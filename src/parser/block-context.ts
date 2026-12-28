@@ -51,6 +51,8 @@ interface BlockInfo {
   next: number
   /** Distance from the block start to the last character that can change the block */
   reach: number
+  /** The text after the block is parsed like the start of a document, see continueAt() */
+  documentStart: boolean
 }
 
 const blockInfo = new NodeProp<BlockInfo>({ perNode: true })
@@ -113,6 +115,12 @@ export class BlockContext implements PartialParse {
   private fragmentIndex = 0
   private to: number
   readonly input: TrackedInput
+
+  // Pragmas are allowed at the current position
+  private documentStart = true
+
+  // Start of the elements in the buffer
+  private bufferStart = 0
 
   // Finished parts of the document, with positions relative to its start
   private blocks: Tree[] = []
@@ -190,12 +198,6 @@ export class BlockContext implements PartialParse {
   }
 
   get line(): Line { return this._line }
-
-  /** Get the end position of the current parsing range */
-  get rangeEnd(): number {
-    this.input.look(this.to)
-    return this.to
-  }
 
   get parsers(): readonly BlockParser[] {
     return this.parser.blockParsers
@@ -275,6 +277,16 @@ export class BlockContext implements PartialParse {
     this.lineEnd = this.findLineEnd(pos)
     this._line.reset(this.readLineText())
     return true
+  }
+
+  /**
+   * Go on after a tag in the middle of a line, as if the rest of the text was a document of its own.
+   * A block parser has to return null after that. Parsing the rest recursively isn't possible,
+   * because a line with a few hundred tags would overflow the stack.
+   */
+  continueAt(pos: number) {
+    this.skipToPosition(pos)
+    this.documentStart = true
   }
 
   /**
@@ -377,6 +389,7 @@ export class BlockContext implements PartialParse {
    * Add an element to the buffer
    */
   addElement(elt: Element) {
+    if (!this.buf.content.length) this.bufferStart = elt.from
     this.buf.writeElement(elt, -this.block.from)
   }
 
@@ -427,14 +440,12 @@ export class BlockContext implements PartialParse {
       return this.finishDocument()
     }
 
-    // Parse pragmas at start of document
-    if (this.lineStart === this.ranges[0].from) {
-      this.parsePragmas()
-    }
-
     // Parse blocks until we run out of input
     while (!this.atEnd) {
-      if (this._line.text.trim() === "") this.nextLine()
+      if (this.documentStart) {
+        this.documentStart = false
+        this.parsePragmas()
+      } else if (this._line.text.trim() === "") this.nextLine()
       else if (!this.reuseBlock(false)) this.recordBlock(false, () => this.parseBlock())
     }
 
@@ -462,6 +473,7 @@ export class BlockContext implements PartialParse {
     this.blocks.push(block)
     this.blockPositions.push(pos - this.ranges[0].from)
     this.skipToPosition(pos + info.next)
+    this.documentStart = info.documentStart
     return true
   }
 
@@ -474,13 +486,19 @@ export class BlockContext implements PartialParse {
     this.input.reach = 0
     this.input.look(this.lineEnd)
     parse()
-    this.finishElements(start, { parser: this.parser, pragma, next: this.lineStart - start, reach: this.input.reach - start })
+    this.finishElements(start, {
+      parser: this.parser,
+      pragma,
+      next: this.lineStart - start,
+      reach: this.input.reach - start,
+      documentStart: this.documentStart
+    })
   }
 
   /**
    * Turn the elements in the buffer into a subtree of the document
    */
-  private finishElements(start: number = this.ranges[0].from, info?: BlockInfo) {
+  private finishElements(start: number = this.bufferStart, info?: BlockInfo) {
     if (!this.buf.content.length) return
     const position = start - this.ranges[0].from
     const { children, positions, length } = Tree.build({
@@ -732,7 +750,7 @@ export class BlockContext implements PartialParse {
           // Leaf block consumed, move to next line
           this.nextLine()
         }
-        // null means composite block started, continue on same line
+        // null means that the parser has already moved to the next position
         return
       }
     }
@@ -977,7 +995,7 @@ export class BlockContext implements PartialParse {
 
     // Parse the content range as a fresh document
     const content = this.input.read(from, to)
-    const tree = this.parser.parse(content)
+    const tree = this.parser.parseNested(content)
 
     // Extract elements from the tree, adjusting positions
     return this.extractElements(tree, from)

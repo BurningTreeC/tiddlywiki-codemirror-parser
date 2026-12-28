@@ -7,7 +7,7 @@
 import { Type } from "./types"
 import { Element, elt, Line, BlockParser, BlockResult, Ch, space } from "./core"
 import type { BlockContext } from "./block-context"
-import { parseTransclusionTarget, parseMacroParams, createFilterTextRef, createFilterVariable, createAttributeNameElement, parseFilterOperandPlaceholders, parseFilterExpressionDetailed, skipBracedBlock } from "./utils"
+import { parseTransclusionTarget, parseMacroParams, createFilterTextRef, createFilterVariable, createAttributeNameElement, parseFilterOperandPlaceholders, parseFilterExpressionDetailed, skipBracedBlock, forEachTag } from "./utils"
 
 // ============================================================================
 // Heading Parser (! to !!!!!!)
@@ -864,15 +864,12 @@ export const MacroCallBlock: BlockParser = {
       // Multi-line macro: accumulate lines until we find >>
       while (cx.nextLine()) {
         const currentLine = cx.line.text
-        // Read from the document so real line terminators (\n or \r\n) are
-        // preserved; joining with a single '\n' would drift offsets on CRLF docs
-        allContent = cx.input.read(start, cx.lineStart + currentLine.length)
 
         // Check for >> anywhere in this line (skip braced blocks)
         const closeMatch = findCloseAngleAngle(currentLine, 0)
         if (closeMatch !== -1) {
           // Found >> - macro ends here
-          closeIdx = allContent.length - (currentLine.length - closeMatch)
+          closeIdx = cx.lineStart + closeMatch - start
           const macroEndPos = cx.lineStart + closeMatch + 2
           endPos = cx.lineStart + currentLine.length
 
@@ -886,6 +883,10 @@ export const MacroCallBlock: BlockParser = {
         }
         endPos = cx.lineStart + currentLine.length
       }
+
+      // Read from the document so real line terminators (\n or \r\n) are
+      // preserved; joining with a single '\n' would drift offsets on CRLF docs
+      allContent = cx.input.read(start, endPos)
 
       // If still no closing >>, this is an incomplete multi-line macro
       if (closeIdx === -1) {
@@ -1508,6 +1509,55 @@ const placeholderCloseTagBlockRe = /^(\s*)<\/\$([a-zA-Z][a-zA-Z0-9\-_]*)\$>/
 // Self-closing check
 const selfClosingRe = /\/>\s*$/
 
+interface TagEnd {
+  /** Position after the ">" */
+  pos: number
+  selfClose: boolean
+}
+
+/**
+ * Look for the end of an opening tag on the lines after the current one, and move to the line where it ends.
+ *
+ * The text is scanned again only when it's twice as long as before. Scanning it after every line would take
+ * very long while a tag at the top of a long tiddler isn't finished yet.
+ *
+ * @param from Start of the text that has to be scanned
+ * @param scanned Length of the text that has already been scanned
+ * @param find Returns null if the text is too short, and false if the tag can't end after more text either
+ */
+function findTagEndBelow(
+  cx: BlockContext,
+  from: number,
+  scanned: number,
+  find: (text: string) => TagEnd | null | false
+): { text: string, tagEnd: TagEnd } | null {
+  const savedPos = cx.savePosition()
+  let end = from + scanned
+  let more = true
+  while (more) {
+    more = cx.nextLine()
+    if (more) {
+      end = cx.lineStart + cx.line.text.length
+      if (end - from < scanned * 2) continue
+    }
+    if (end - from <= scanned) break
+
+    // Read from the document so real line terminators (\n or \r\n) are
+    // preserved; joining with a single '\n' would drift offsets on CRLF docs
+    const text = cx.input.read(from, end)
+    scanned = text.length
+    const tagEnd = find(text)
+    if (tagEnd === false) break
+    if (tagEnd) {
+      cx.restorePosition(savedPos)
+      while (cx.lineStart + cx.line.text.length < from + tagEnd.pos) cx.nextLine()
+      return { text, tagEnd }
+    }
+  }
+  cx.restorePosition(savedPos)
+  return null
+}
+
 export const HTMLBlock: BlockParser = {
   name: "HTMLBlock",
   parse(cx: BlockContext, line: Line): BlockResult {
@@ -1542,7 +1592,7 @@ export const HTMLBlock: BlockParser = {
       let tagEndLine = cx.lineStart + text.length
 
       // Find closing > (handling quoted strings, etc.)
-      const findTagEndInText = (searchText: string): { pos: number, selfClose: boolean } | null => {
+      const findTagEndInText = (searchText: string): TagEnd | null | false => {
         let pos = 0
         while (pos < searchText.length) {
           const ch = searchText[pos]
@@ -1578,7 +1628,7 @@ export const HTMLBlock: BlockParser = {
             pos += 2
           } else if (ch === '<') {
             // Encountering < means the tag was never properly closed
-            return null
+            return false
           } else {
             pos++
           }
@@ -1589,19 +1639,17 @@ export const HTMLBlock: BlockParser = {
       let tagEndResult = findTagEndInText(afterPlaceholder)
 
       // If not found, scan subsequent lines
-      const savedPos = cx.savePosition()
-      while (!tagEndResult) {
-        if (!cx.nextLine()) break
-        // Read from the document so real line terminators (\n or \r\n) are
-        // preserved; joining with a single '\n' would drift offsets on CRLF docs
-        accumulatedAttrs = cx.input.read(attrsStart, cx.lineStart + cx.line.text.length)
-        tagEndLine = cx.lineStart + cx.line.text.length
-        tagEndResult = findTagEndInText(accumulatedAttrs)
+      if (tagEndResult === null) {
+        const below = findTagEndBelow(cx, attrsStart, afterPlaceholder.length, findTagEndInText)
+        if (below) {
+          tagEndResult = below.tagEnd
+          accumulatedAttrs = below.text
+          tagEndLine = cx.lineStart + cx.line.text.length
+        }
       }
 
       if (!tagEndResult) {
-        // No closing > found - restore and parse as simple paragraph
-        cx.restorePosition(savedPos)
+        // No closing > found - parse as simple paragraph
         const inlineElements = cx.parser.parseInline(text, start)
         cx.addElement(cx.elt(Type.Paragraph, start, start + text.length, inlineElements as Element[]))
         return true
@@ -1812,8 +1860,9 @@ export const HTMLBlock: BlockParser = {
     /**
      * Find the first > or /> that closes the opening tag, properly handling
      * > inside quoted strings, macros, transclusions, etc.
+     * Returns false if another tag starts before the end.
      */
-    const findOpeningTagEnd = (text: string): { pos: number, selfClose: boolean } | null => {
+    const findOpeningTagEnd = (text: string): TagEnd | null | false => {
       let pos = 0
       const len = text.length
 
@@ -1863,7 +1912,7 @@ export const HTMLBlock: BlockParser = {
 
           // </ definitely starts a closing tag - we're incomplete
           if (nextCh === '/') {
-            return null
+            return false
           }
 
           // Check if this looks like a real tag: <tagname or <$widget
@@ -1883,10 +1932,10 @@ export const HTMLBlock: BlockParser = {
               pos = scanPos + 1
             } else if (afterWord === '/' && text[scanPos + 1] === '>') {
               // <word/> - self-closing tag, our tag is incomplete
-              return null
+              return false
             } else if (afterWord && (/\s/.test(afterWord) || afterWord === '=')) {
               // <word ... or <word= - has attributes, definitely a new tag
-              return null
+              return false
             } else {
               // <word followed by other chars - skip the word part
               pos = scanPos
@@ -1929,19 +1978,12 @@ export const HTMLBlock: BlockParser = {
     let accumulatedText = afterTagName
 
     // If not found on current line, keep reading lines until end of document
-    // Save position so we can restore if we don't find the tag end
-    const savedPos = cx.savePosition()
-    while (!tagEndResult) {
-      if (!cx.nextLine()) break
-      // Read from the document so real line terminators (\n or \r\n) are
-      // preserved; joining with a single '\n' would drift offsets on CRLF docs
-      accumulatedText = cx.input.read(attrsStart, cx.lineStart + cx.line.text.length)
-      tagEndResult = findOpeningTagEnd(accumulatedText)
-    }
-
-    // If we didn't find the tag end, restore position to just after the first line
-    if (!tagEndResult) {
-      cx.restorePosition(savedPos)
+    if (tagEndResult === null) {
+      const below = findTagEndBelow(cx, attrsStart, afterTagName.length, findOpeningTagEnd)
+      if (below) {
+        tagEndResult = below.tagEnd
+        accumulatedText = below.text
+      }
     }
 
     if (tagEndResult) {
@@ -2069,10 +2111,6 @@ export const HTMLBlock: BlockParser = {
 
     // Determine if this is a multi-line block with content
     if (!selfClose) {
-      const openRe = new RegExp(`<${tagName.replace(/\$/g, '\\$')}(?:\\s|>|/>)`)
-      const closeRe = new RegExp(`</${tagName.replace(/\$/g, '\\$')}>`)
-      // For multi-line: match closing tag at start of line with optional indent
-      const closeReWithIndent = new RegExp(`^(\\s*)</${tagName.replace(/\$/g, '\\$')}>`)
       let blockEnd = openingTagLineEnd
       let foundClose = false
 
@@ -2157,17 +2195,8 @@ export const HTMLBlock: BlockParser = {
             cx.addElement(elt(isWidget ? Type.Widget : Type.HTMLBlock, start, closeTagEnd, children))
 
             // Parse the remaining content as sibling block elements
-            const remainingStart = closeTagEnd
-            const remainingEnd = cx.rangeEnd
-            if (remainingEnd > remainingStart) {
-              const siblingElements = cx.parseContentRange(remainingStart, remainingEnd, false)
-              for (const sibling of siblingElements) {
-                cx.addElement(sibling)
-              }
-              // Skip past the content we just parsed to avoid double-parsing
-              cx.skipToPosition(remainingEnd)
-            }
-            return true
+            cx.continueAt(closeTagEnd)
+            return null
           }
           // Regular inline content - parse as before
           const afterCloseStart = closeTagEnd
@@ -2188,168 +2217,8 @@ export const HTMLBlock: BlockParser = {
         let nestLevel = 1
         let otherWidgetLevel = 0  // Track OTHER widgets (different name) to detect "trapped" closing tags
 
-        // Helper function to find real tags in text, excluding filter variable references
-        // Returns array of { pos, name, isClose, isSelfClosing }
-        const findRealTags = (text: string): Array<{ pos: number, name: string, isClose: boolean, isSelfClosing: boolean }> => {
-          const tags: Array<{ pos: number, name: string, isClose: boolean, isSelfClosing: boolean }> = []
-          let i = 0
-          let filterDepth = 0      // [...]
-          let filterRunDepth = 0   // {{{...}}}
-          let transcludeDepth = 0  // {{...}}
-          let macroDepth = 0       // <<...>>
-          let conditionalDepth = 0 // <%if%>...<%endif%>
-
-          while (i < text.length) {
-            const ch = text[i]
-            const ch2 = text.slice(i, i + 2)
-            const ch3 = text.slice(i, i + 3)
-
-            // Track <%if%>...<%endif%> conditionals
-            // <%if opens, <%endif%> closes (<%else%> and <%elseif%> continue same level)
-            if (ch2 === '<%') {
-              const conditionalMatch = text.slice(i).match(/^<%\s*(if|endif)\b/)
-              if (conditionalMatch) {
-                if (conditionalMatch[1] === 'if') {
-                  conditionalDepth++
-                } else if (conditionalMatch[1] === 'endif' && conditionalDepth > 0) {
-                  conditionalDepth--
-                }
-                // Skip past the <% to avoid re-matching
-                i += 2
-                continue
-              }
-            }
-
-            // Track filter/transclusion/macro contexts
-            if (ch3 === '{{{') {
-              filterRunDepth++
-              i += 3
-              continue
-            }
-            if (ch3 === '}}}' && filterRunDepth > 0) {
-              filterRunDepth--
-              i += 3
-              continue
-            }
-            if (ch2 === '{{' && ch3 !== '{{{') {
-              transcludeDepth++
-              i += 2
-              continue
-            }
-            if (ch2 === '}}' && ch3 !== '}}}' && transcludeDepth > 0) {
-              transcludeDepth--
-              i += 2
-              continue
-            }
-            if (ch2 === '<<') {
-              macroDepth++
-              i += 2
-              continue
-            }
-            if (ch2 === '>>' && macroDepth > 0) {
-              macroDepth--
-              i += 2
-              continue
-            }
-            if (ch === '[') {
-              filterDepth++
-              i++
-              continue
-            }
-            if (ch === ']' && filterDepth > 0) {
-              filterDepth--
-              i++
-              continue
-            }
-
-            // Skip quoted strings (but only track them, don't skip tags inside)
-            if (ch === '"' || ch === "'") {
-              const quote = ch
-              i++
-              while (i < text.length && text[i] !== quote) {
-                if (text[i] === '\\') i++
-                i++
-              }
-              i++ // skip closing quote
-              continue
-            }
-
-            // Only look for tags when NOT inside filter/transclusion/macro contexts
-            if (filterDepth === 0 && filterRunDepth === 0 && transcludeDepth === 0 && macroDepth === 0 && conditionalDepth === 0) {
-              // Check for closing tag </name>
-              const closeMatch = text.slice(i).match(/^<\/([a-zA-Z\$][a-zA-Z0-9\-\$\.]*)>/)
-              if (closeMatch) {
-                tags.push({ pos: i, name: closeMatch[1], isClose: true, isSelfClosing: false })
-                i += closeMatch[0].length
-                continue
-              }
-
-              // Check for opening tag <name or <name> or <name />
-              const openMatch = text.slice(i).match(/^<([a-zA-Z\$][a-zA-Z0-9\-\$\.]*)(?=[\s>\/])/)
-              if (openMatch) {
-                const tagNameLower = openMatch[1].toLowerCase()
-                // HTML void elements are always self-closing (don't need />)
-                const voidElements = ['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']
-                let isSelfClosing = voidElements.includes(tagNameLower)
-
-                // If not a void element, check if explicitly self-closing by scanning to find actual tag end
-                // Must handle <<...>>, {{...}}, quoted strings inside attributes
-                if (!isSelfClosing) {
-                let scanPos = i + openMatch[0].length
-                let inMacro = 0
-                let inTransclude = 0
-                let inFilterRun = 0
-                while (scanPos < text.length) {
-                  const sch = text[scanPos]
-                  const sch2 = text.slice(scanPos, scanPos + 2)
-                  const sch3 = text.slice(scanPos, scanPos + 3)
-
-                  if (sch3 === '{{{') { inFilterRun++; scanPos += 3; continue }
-                  if (sch3 === '}}}' && inFilterRun > 0) { inFilterRun--; scanPos += 3; continue }
-                  if (sch2 === '{{' && sch3 !== '{{{') { inTransclude++; scanPos += 2; continue }
-                  if (sch2 === '}}' && sch3 !== '}}}' && inTransclude > 0) { inTransclude--; scanPos += 2; continue }
-                  if (sch2 === '<<') { inMacro++; scanPos += 2; continue }
-                  if (sch2 === '>>' && inMacro > 0) { inMacro--; scanPos += 2; continue }
-
-                  if (sch === '"' || sch === "'") {
-                    const q = sch
-                    scanPos++
-                    while (scanPos < text.length && text[scanPos] !== q) {
-                      if (text[scanPos] === '\\') scanPos++
-                      scanPos++
-                    }
-                    scanPos++ // skip closing quote
-                    continue
-                  }
-
-                  // Only check for tag end when not inside nested constructs
-                  if (inMacro === 0 && inTransclude === 0 && inFilterRun === 0) {
-                    if (sch2 === '/>') {
-                      isSelfClosing = true
-                      break
-                    }
-                    if (sch === '>') {
-                      isSelfClosing = false
-                      break
-                    }
-                  }
-                  scanPos++
-                  }
-                }
-                tags.push({ pos: i, name: openMatch[1], isClose: false, isSelfClosing })
-                i += openMatch[0].length
-                continue
-              }
-            }
-
-            i++
-          }
-          return tags
-        }
-
         // Count nested tags in the same-line content BEFORE entering the search loop
-        const sameLineTags = findRealTags(sameLineContent)
-        for (const tag of sameLineTags) {
+        forEachTag(sameLineContent, tag => {
           if (tag.name === tagName) {
             if (tag.isClose) {
               // Only decrement for nested same-name tags, not when trapped
@@ -2368,7 +2237,8 @@ export const HTMLBlock: BlockParser = {
               otherWidgetLevel++
             }
           }
-        }
+          return false
+        })
 
         // Save position in case we don't find a closing tag
         const savedPosForClose = cx.savePosition()
@@ -2376,14 +2246,11 @@ export const HTMLBlock: BlockParser = {
         while (cx.nextLine()) {
           const lineText = cx.line.text
 
-          // Find all real tags on this line (excluding filter variable references)
-          const lineTags = findRealTags(lineText)
-
           // Process tags in order
           let lastCloseIndex = -1
           let closeTagLength = 0
 
-          for (const tag of lineTags) {
+          forEachTag(lineText, tag => {
             if (tag.name === tagName) {
               if (tag.isClose) {
                 // Only accept this as our closing tag if:
@@ -2393,7 +2260,7 @@ export const HTMLBlock: BlockParser = {
                   nestLevel--
                   lastCloseIndex = tag.pos
                   closeTagLength = tagName.length + 3 // </name>
-                  break // Found our match
+                  return true // Found our match
                 } else if (nestLevel > 1) {
                   // Nested same-name tag closing - always decrement
                   nestLevel--
@@ -2411,7 +2278,8 @@ export const HTMLBlock: BlockParser = {
                 otherWidgetLevel++
               }
             }
-          }
+            return false
+          })
 
           if (lastCloseIndex !== -1 && nestLevel === 0 && otherWidgetLevel === 0) {
             // Found our closing tag
@@ -2476,19 +2344,9 @@ export const HTMLBlock: BlockParser = {
               // First add the current element
               cx.addElement(elt(isWidget ? Type.Widget : Type.HTMLBlock, start, blockEnd, children))
 
-              // Parse the remaining content as new block elements and add as siblings
-              // Use rangeEnd to capture multi-line tags that start here
-              const remainingStart = closingTagEndPos
-              const remainingEnd = cx.rangeEnd
-              if (remainingEnd > remainingStart) {
-                const siblingElements = cx.parseContentRange(remainingStart, remainingEnd, false)
-                for (const sibling of siblingElements) {
-                  cx.addElement(sibling)
-                }
-                // Skip past the content we just parsed to avoid double-parsing
-                cx.skipToPosition(remainingEnd)
-              }
-              return true
+              // Parse the remaining content as sibling block elements
+              cx.continueAt(closingTagEndPos)
+              return null
             }
 
             foundClose = true
@@ -2529,17 +2387,8 @@ export const HTMLBlock: BlockParser = {
       cx.addElement(elt(isWidget ? Type.Widget : Type.HTMLBlock, start, openingTagEnd, children))
 
       // Parse the remaining content as sibling elements
-      const remainingStart = openingTagEnd
-      const remainingEnd = cx.rangeEnd
-      if (remainingEnd > remainingStart) {
-        const siblingElements = cx.parseContentRange(remainingStart, remainingEnd, false)
-        for (const sibling of siblingElements) {
-          cx.addElement(sibling)
-        }
-        // Skip past the content we just parsed
-        cx.skipToPosition(remainingEnd)
-      }
-      return true
+      cx.continueAt(openingTagEnd)
+      return null
     }
 
     cx.addElement(elt(isWidget ? Type.Widget : Type.HTMLBlock, start, openingTagEnd, children))

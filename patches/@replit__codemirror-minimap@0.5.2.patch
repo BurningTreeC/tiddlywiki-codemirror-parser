@@ -1,7 +1,16 @@
 diff --git a/dist/index.js b/dist/index.js
-index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..fcabea6b526d7906550b0dbaad9cf229445692e4 100644
+index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..17483ba418ced47e84f5ee03badaa8e1e407a8ba 100644
 --- a/dist/index.js
 +++ b/dist/index.js
+@@ -2,7 +2,7 @@
+ import { EditorView, ViewPlugin } from '@codemirror/view';
+ import crelt from 'crelt';
+ import { setDiagnosticsEffect, diagnosticCount, forEachDiagnostic } from '@codemirror/lint';
+-import { foldEffect, unfoldEffect, foldedRanges, language, highlightingFor } from '@codemirror/language';
++import { foldEffect, unfoldEffect, foldedRanges, language, highlightingFor, syntaxTree, syntaxTreeAvailable } from '@codemirror/language';
+ import { highlightTree } from '@lezer/highlight';
+ import { TreeFragment } from '@lezer/common';
+ 
 @@ -87,6 +87,94 @@
      },
  });
@@ -163,14 +172,14 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..fcabea6b526d7906550b0dbaad9cf229
 +    }
 +    computeTop() {
 +        if (this._isDragging || !this.dom) {
++            return;
++        }
++        const m = getMinimapMetrics(this.view);
++        if (!isFinite(m.scale) || m.scale <= 0) {
              return;
          }
 -        const height = this.view.dom.clientHeight / SCALE;
 -        this.dom.style.height = height + "px";
-+        const m = getMinimapMetrics(this.view);
-+        if (!isFinite(m.scale) || m.scale <= 0) {
-+            return;
-+        }
 +        // The overlay marks the visible viewport. Both its top and its height are
 +        // measured in editor pixels (which include wrapped-line height), so the
 +        // box lines up with the text drawn in the minimap regardless of wrapping:
@@ -207,10 +216,10 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..fcabea6b526d7906550b0dbaad9cf229
 +        let top = align === "center" ? editorY - clientHeight / 2 : editorY;
 +        if (!isFinite(top) || top < 0) {
 +            top = 0;
-+        }
+         }
 +        if (top > maxScroll) {
 +            top = maxScroll;
-         }
++        }
 +        scrollDOM.scrollTop = top;
      }
      computeShowOverlay() {
@@ -333,7 +342,42 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..fcabea6b526d7906550b0dbaad9cf229
      }
      destroy() {
          this.remove();
-@@ -1066,8 +1208,9 @@
+@@ -692,18 +834,23 @@
+         if (this.themeChanged()) {
+             this._fontInfoMap.clear();
+         }
+-        /* Incrementally parse the tree based on previous tree + changes */
+-        let treeFragments = undefined;
+-        if (this._previousTree && changes) {
+-            const previousFragments = TreeFragment.addTree(this._previousTree);
+-            const changedRanges = [];
+-            changes.iterChangedRanges((fromA, toA, fromB, toB) => changedRanges.push({ fromA, toA, fromB, toB }));
+-            treeFragments = TreeFragment.applyChanges(previousFragments, changedRanges);
+-        }
+-        /* Parse the document into a lezer tree */
+-        const docToString = state.doc.toString();
+         const parser = (_a = state.facet(language)) === null || _a === void 0 ? void 0 : _a.parser;
+-        const tree = parser ? parser.parse(docToString, treeFragments) : undefined;
++        let tree = undefined;
++        if (parser && syntaxTreeAvailable(state)) {
++            // The editor has already parsed this document, don't parse it a second time
++            tree = syntaxTree(state);
++        }
++        else if (parser) {
++            /* Incrementally parse the tree based on previous tree + changes */
++            let treeFragments = undefined;
++            if (this._previousTree && changes) {
++                const previousFragments = TreeFragment.addTree(this._previousTree);
++                const changedRanges = [];
++                changes.iterChangedRanges((fromA, toA, fromB, toB) => changedRanges.push({ fromA, toA, fromB, toB }));
++                treeFragments = TreeFragment.applyChanges(previousFragments, changedRanges);
++            }
++            tree = parser.parse(state.doc.toString(), treeFragments);
++        }
+         this._previousTree = tree;
+         /* Highlight the document, and store the text and tags for each line */
+         const highlighter = {
+@@ -1066,8 +1213,9 @@
          this.canvas.width = this.getWidth() * Scale.PixelMultiplier;
          const domHeight = this.view.dom.getBoundingClientRect().height;
          this.inner.style.minHeight = domHeight + "px";
@@ -345,7 +389,7 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..fcabea6b526d7906550b0dbaad9cf229
          const context = this.canvas.getContext("2d");
          if (!context) {
              return;
-@@ -1075,12 +1218,43 @@
+@@ -1075,12 +1223,43 @@
          context.clearRect(0, 0, this.canvas.width, this.canvas.height);
          /* We need to get the correct font dimensions before this to measure characters */
          const { charWidth, lineHeight } = this.text.measure(context);
@@ -377,7 +421,7 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..fcabea6b526d7906550b0dbaad9cf229
 +                block = this.view.lineBlockAt(row[0].from);
 +            }
 +            catch (e) {
-+                break;
+                 break;
 +            }
 +            // Position every row by its real editor geometry: a wrapped line is
 +            // taller in the editor, so its block.top is pushed down and the rows
@@ -385,7 +429,7 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..fcabea6b526d7906550b0dbaad9cf229
 +            // minimap track the wrapped text instead of assuming uniform lines.
 +            const offsetY = block.top * m.scale - m.canvasTop;
 +            if (offsetY > m.canvasHeight) {
-                 break;
++                break;
 +            }
 +            if (offsetY + block.height * m.scale < 0) {
 +                continue;
@@ -393,7 +437,7 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..fcabea6b526d7906550b0dbaad9cf229
              const drawContext = {
                  offsetX: 0,
                  offsetY,
-@@ -1101,31 +1275,9 @@
+@@ -1101,31 +1280,9 @@
              this.text.drawLine(drawContext, i + 1);
              this.selection.drawLine(drawContext, i + 1);
              this.diagnostic.drawLine(drawContext, i + 1);

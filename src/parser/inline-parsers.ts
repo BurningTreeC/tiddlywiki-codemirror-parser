@@ -23,6 +23,7 @@ import {
   parseFilterOperandPlaceholders,
   parseFilterExpressionDetailed,
   skipBracedBlock,
+  forEachTag,
 } from "./utils"
 
 // ============================================================================
@@ -37,6 +38,7 @@ import {
 
 export const Escape: InlineParser = {
   name: "Escape",
+  startChars: "~",
   parse(cx: InlineContext, next: number, pos: number): number {
     if (next !== Ch.Tilde) return -1
 
@@ -61,6 +63,7 @@ const entityRe = /^&(?:#x[0-9a-fA-F]+|#[0-9]+|[a-zA-Z]+);/
 
 export const Entity: InlineParser = {
   name: "Entity",
+  startChars: "&",
   parse(cx: InlineContext, next: number, pos: number): number {
     if (next !== Ch.Ampersand) return -1
 
@@ -78,6 +81,7 @@ export const Entity: InlineParser = {
 
 export const InlineCode: InlineParser = {
   name: "InlineCode",
+  startChars: "`",
   parse(cx: InlineContext, next: number, pos: number): number {
     if (next !== Ch.Backtick) return -1
 
@@ -123,6 +127,7 @@ export const InlineCode: InlineParser = {
 
 export const InlineKaTeX: InlineParser = {
   name: "InlineKaTeX",
+  startChars: "$",
   after: "InlineCode",  // Position after InlineCode
   parse(cx: InlineContext, next: number, pos: number): number {
     // Check for $$ (but not $$$)
@@ -176,31 +181,37 @@ const SubscriptDelim: DelimiterType = { resolve: "Subscript", mark: "SubscriptMa
 
 export const Bold: InlineParser = {
   name: "Bold",
+  startChars: "'",
   parse: createDelimiterParser({ charCode: Ch.Apostrophe, delimType: BoldDelim })
 }
 
 export const Italic: InlineParser = {
   name: "Italic",
+  startChars: "/",
   parse: createDelimiterParser({ charCode: Ch.Slash, delimType: ItalicDelim })
 }
 
 export const Underline: InlineParser = {
   name: "Underline",
+  startChars: "_",
   parse: createDelimiterParser({ charCode: Ch.Underscore, delimType: UnderlineDelim })
 }
 
 export const Strikethrough: InlineParser = {
   name: "Strikethrough",
+  startChars: "~",
   parse: createDelimiterParser({ charCode: Ch.Tilde, delimType: StrikethroughDelim })
 }
 
 export const Superscript: InlineParser = {
   name: "Superscript",
+  startChars: "^",
   parse: createDelimiterParser({ charCode: Ch.Caret, delimType: SuperscriptDelim })
 }
 
 export const Subscript: InlineParser = {
   name: "Subscript",
+  startChars: ",",
   parse: createDelimiterParser({ charCode: Ch.Comma, delimType: SubscriptDelim })
 }
 
@@ -216,6 +227,7 @@ const cssStylesRe = /^((?:[^\.\r\n\s:]+:[^\r\n;]+;)+)/
 
 export const Highlight: InlineParser = {
   name: "Highlight",
+  startChars: "@",
   parse(cx: InlineContext, next: number, pos: number): number {
     if (next !== Ch.At || cx.char(pos + 1) !== Ch.At) return -1
 
@@ -306,6 +318,7 @@ function createLinkTargetElement(cx: InlineContext, target: string, start: numbe
 
 export const WikiLink: InlineParser = {
   name: "WikiLink",
+  startChars: "[",
   parse(cx: InlineContext, next: number, pos: number): number {
     if (next !== Ch.LeftBracket || cx.char(pos + 1) !== Ch.LeftBracket) return -1
 
@@ -370,6 +383,7 @@ const extLinkRe = /^\[ext\[([^\]|]*?)(?:\|([^\]]*?))?\]\]/
 
 export const ExternalLink: InlineParser = {
   name: "ExternalLink",
+  startChars: "[",
   parse(cx: InlineContext, next: number, pos: number): number {
     if (next !== Ch.LeftBracket) return -1
 
@@ -431,6 +445,7 @@ const imgLinkRe = /^\[img(\s+[^\[]+)?\[([^\]|]*?)(?:\|([^\]]*?))?\]\]/
 
 export const ImageLink: InlineParser = {
   name: "ImageLink",
+  startChars: "[",
   parse(cx: InlineContext, next: number, pos: number): number {
     if (next !== Ch.LeftBracket) return -1
 
@@ -542,6 +557,7 @@ export const ImageLink: InlineParser = {
 
 export const IncompleteFilterRun: InlineParser = {
   name: "IncompleteFilterRun",
+  startChars: "[",
   parse(cx: InlineContext, next: number, pos: number): number {
     if (next !== Ch.LeftBracket) return -1
 
@@ -670,6 +686,7 @@ const transclusionRe = /^\{\{([^{}|]*?)(?:\|\|([^{}|]+?))?(?:\|([^{}]+?))?\}\}/
 
 export const Transclusion: InlineParser = {
   name: "Transclusion",
+  startChars: "{",
   parse(cx: InlineContext, next: number, pos: number): number {
     if (next !== Ch.LeftBrace || cx.char(pos + 1) !== Ch.LeftBrace) return -1
     // Make sure it's not {{{
@@ -731,6 +748,7 @@ export const Transclusion: InlineParser = {
 
 export const FilteredTransclusion: InlineParser = {
   name: "FilteredTransclusion",
+  startChars: "{",
   parse(cx: InlineContext, next: number, pos: number): number {
     if (next !== Ch.LeftBrace || cx.char(pos + 1) !== Ch.LeftBrace || cx.char(pos + 2) !== Ch.LeftBrace) return -1
 
@@ -804,6 +822,7 @@ export const FilteredTransclusion: InlineParser = {
 
 export const MVVDisplayInline: InlineParser = {
   name: "MVVDisplay",
+  startChars: "(",
   parse(cx: InlineContext, next: number, pos: number): number {
     // Must start with ((
     if (next !== 40 /* ( */ || cx.char(pos + 1) !== 40 /* ( */) return -1
@@ -880,6 +899,7 @@ export const MVVDisplayInline: InlineParser = {
 
 export const MacroCall: InlineParser = {
   name: "MacroCall",
+  startChars: "<",
   parse(cx: InlineContext, next: number, pos: number): number {
     if (next !== Ch.LessThan || cx.char(pos + 1) !== Ch.LessThan) return -1
     // Don't parse <<< as a macro (it's block quote syntax)
@@ -1773,6 +1793,7 @@ const placeholderTagRe = /^<\$([a-zA-Z][a-zA-Z0-9\-_]*)\$/
 
 export const Widget: InlineParser = {
   name: "Widget",
+  startChars: "<",
   parse(cx: InlineContext, next: number, pos: number): number {
     if (next !== Ch.LessThan) return -1
     if (cx.char(pos + 1) !== Ch.Dollar) return -1
@@ -1959,131 +1980,18 @@ export const Widget: InlineParser = {
     const closeTagPattern = `</${name}>`
     const restOfText = text.slice(afterName + tagResult.end)
 
-    // Helper function to find real tags in text, excluding filter variable references
-    // Same logic as in block-parsers.ts
-    const findRealTags = (text: string): Array<{ pos: number, name: string, isClose: boolean, isSelfClosing: boolean }> => {
-      const tags: Array<{ pos: number, name: string, isClose: boolean, isSelfClosing: boolean }> = []
-      let i = 0
-      let filterDepth = 0
-      let filterRunDepth = 0
-      let transcludeDepth = 0
-      let macroDepth = 0
-      let conditionalDepth = 0
-
-      while (i < text.length) {
-        const ch = text[i]
-        const ch2 = text.slice(i, i + 2)
-        const ch3 = text.slice(i, i + 3)
-
-        // Track <%if%>...<%endif%> conditionals
-        if (ch2 === '<%') {
-          const conditionalMatch = text.slice(i).match(/^<%\s*(if|endif)\b/)
-          if (conditionalMatch) {
-            if (conditionalMatch[1] === 'if') conditionalDepth++
-            else if (conditionalMatch[1] === 'endif' && conditionalDepth > 0) conditionalDepth--
-            i += 2
-            continue
-          }
-        }
-
-        // Track filter/transclusion/macro contexts
-        if (ch3 === '{{{') { filterRunDepth++; i += 3; continue }
-        if (ch3 === '}}}' && filterRunDepth > 0) { filterRunDepth--; i += 3; continue }
-        if (ch2 === '{{' && ch3 !== '{{{') { transcludeDepth++; i += 2; continue }
-        if (ch2 === '}}' && ch3 !== '}}}' && transcludeDepth > 0) { transcludeDepth--; i += 2; continue }
-        if (ch2 === '<<') { macroDepth++; i += 2; continue }
-        if (ch2 === '>>' && macroDepth > 0) { macroDepth--; i += 2; continue }
-        if (ch === '[') { filterDepth++; i++; continue }
-        if (ch === ']' && filterDepth > 0) { filterDepth--; i++; continue }
-
-        // Skip quoted strings
-        if (ch === '"' || ch === "'") {
-          const quote = ch
-          i++
-          while (i < text.length && text[i] !== quote) {
-            if (text[i] === '\\') i++
-            i++
-          }
-          i++
-          continue
-        }
-
-        // Only look for tags when NOT inside filter/transclusion/macro contexts
-        if (filterDepth === 0 && filterRunDepth === 0 && transcludeDepth === 0 && macroDepth === 0 && conditionalDepth === 0) {
-          // Check for closing tag </name>
-          const closeMatch = text.slice(i).match(/^<\/([a-zA-Z\$][a-zA-Z0-9\-\$\.]*)>/)
-          if (closeMatch) {
-            tags.push({ pos: i, name: closeMatch[1], isClose: true, isSelfClosing: false })
-            i += closeMatch[0].length
-            continue
-          }
-
-          // Check for opening tag
-          const openMatch = text.slice(i).match(/^<([a-zA-Z\$][a-zA-Z0-9\-\$\.]*)(?=[\s>\/])/)
-          if (openMatch) {
-            const tagNameLower = openMatch[1].toLowerCase()
-            const voidElements = ['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']
-            let isSelfClosing = voidElements.includes(tagNameLower)
-
-            if (!isSelfClosing) {
-              let scanPos = i + openMatch[0].length
-              let inMacro = 0, inTransclude = 0, inFilterRun = 0
-              while (scanPos < text.length) {
-                const sch = text[scanPos]
-                const sch2 = text.slice(scanPos, scanPos + 2)
-                const sch3 = text.slice(scanPos, scanPos + 3)
-
-                if (sch3 === '{{{') { inFilterRun++; scanPos += 3; continue }
-                if (sch3 === '}}}' && inFilterRun > 0) { inFilterRun--; scanPos += 3; continue }
-                if (sch2 === '{{' && sch3 !== '{{{') { inTransclude++; scanPos += 2; continue }
-                if (sch2 === '}}' && sch3 !== '}}}' && inTransclude > 0) { inTransclude--; scanPos += 2; continue }
-                if (sch2 === '<<') { inMacro++; scanPos += 2; continue }
-                if (sch2 === '>>' && inMacro > 0) { inMacro--; scanPos += 2; continue }
-
-                if (sch === '"' || sch === "'") {
-                  const q = sch
-                  scanPos++
-                  while (scanPos < text.length && text[scanPos] !== q) {
-                    if (text[scanPos] === '\\') scanPos++
-                    scanPos++
-                  }
-                  scanPos++
-                  continue
-                }
-
-                if (inMacro === 0 && inTransclude === 0 && inFilterRun === 0) {
-                  if (sch2 === '/>') { isSelfClosing = true; break }
-                  if (sch === '>') { isSelfClosing = false; break }
-                }
-                scanPos++
-              }
-            }
-            tags.push({ pos: i, name: openMatch[1], isClose: false, isSelfClosing })
-            i += openMatch[0].length
-            continue
-          }
-        }
-        i++
-      }
-      return tags
-    }
-
-    // Find all real tags in the content after opening tag
-    const allTags = findRealTags(restOfText)
-
     // Process tags to find matching close with proper depth tracking
     let closeTagIndex = -1
     let depth = 1
     let otherWidgetDepth = 0
 
-    for (const tag of allTags) {
+    forEachTag(restOfText, tag => {
       if (tag.name === name) {
         if (tag.isClose) {
           // Only match if not trapped inside other widgets
           if (depth === 1 && otherWidgetDepth === 0) {
-            depth--
             closeTagIndex = tag.pos
-            break
+            return true
           } else if (depth > 1) {
             depth--
           }
@@ -2099,7 +2007,8 @@ export const Widget: InlineParser = {
           otherWidgetDepth++
         }
       }
-    }
+      return false
+    })
 
     if (closeTagIndex === -1) {
       // No closing tag found - just return the opening tag
@@ -2140,6 +2049,7 @@ const placeholderCloseTagRe = /^<\/\$([a-zA-Z][a-zA-Z0-9\-_]*)\$>/
 
 export const WidgetCloseTag: InlineParser = {
   name: "WidgetCloseTag",
+  startChars: "<",
   // Must run after Widget parser to not interfere with normal widget parsing
   after: "Widget",
   parse(cx: InlineContext, next: number, pos: number): number {
@@ -2229,6 +2139,7 @@ const htmlTagStartRe = /^<([a-zA-Z][a-zA-Z0-9\-]*)/
 
 export const HTMLTag: InlineParser = {
   name: "HTMLTag",
+  startChars: "<",
   parse(cx: InlineContext, next: number, pos: number): number {
     if (next !== Ch.LessThan) return -1
     // Skip if it's a widget
@@ -2326,6 +2237,7 @@ const htmlCloseRe = /^<\/([a-zA-Z][a-zA-Z0-9\-]*)(>)?/
 
 export const HTMLCloseTag: InlineParser = {
   name: "HTMLCloseTag",
+  startChars: "<",
   // Must run after HTMLTag parser to not interfere with normal tag parsing
   after: "HTMLTag",
   parse(cx: InlineContext, next: number, pos: number): number {
@@ -2372,6 +2284,7 @@ export const HTMLCloseTag: InlineParser = {
 
 export const InlineComment: InlineParser = {
   name: "InlineComment",
+  startChars: "<",
   parse(cx: InlineContext, next: number, pos: number): number {
     // Must start with <!--
     if (next !== Ch.LessThan) return -1
@@ -2405,6 +2318,7 @@ export const InlineComment: InlineParser = {
 
 export const Dash: InlineParser = {
   name: "Dash",
+  startChars: "-",
   parse(cx: InlineContext, next: number, pos: number): number {
     if (next !== Ch.Dash) return -1
 
@@ -2429,6 +2343,7 @@ const variableRe = /^\$\(([^)]+)\)\$/
 
 export const VariableSubstitution: InlineParser = {
   name: "VariableSubstitution",
+  startChars: "$",
   parse(cx: InlineContext, next: number, pos: number): number {
     if (next !== Ch.Dollar) return -1
     if (cx.char(pos + 1) !== 40) return -1 // '('
@@ -2460,6 +2375,7 @@ const placeholderRe = /^\$([a-zA-Z][a-zA-Z0-9\-_]*)\$/
 
 export const PlaceholderParam: InlineParser = {
   name: "PlaceholderParam",
+  startChars: "$",
   parse(cx: InlineContext, next: number, pos: number): number {
     if (next !== Ch.Dollar) return -1
 
@@ -2509,6 +2425,7 @@ function isBlockPrefixLetter(ch: number): boolean {
 
 export const CamelCaseLink: InlineParser = {
   name: "CamelCaseLink",
+  startChars: "ABCDEFGHIJKLMNOPQRSTUVWXYZÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖØÙÚÛÜÝÞŐŰ",
   parse(cx: InlineContext, next: number, pos: number): number {
     // Must start with uppercase (A-Z or extended Latin uppercase)
     const isUpperCase = (next >= 65 && next <= 90) ||
@@ -2543,6 +2460,7 @@ const sysLinkRe = /^\$:\/[A-Za-z0-9\u00c0-\u00d6\u00d8-\u00de\u00df-\u00f6\u00f8
 
 export const SystemLink: InlineParser = {
   name: "SystemLink",
+  startChars: "$",
   parse(cx: InlineContext, next: number, pos: number): number {
     if (next !== Ch.Dollar) return -1
 
@@ -2567,6 +2485,7 @@ const trailingPunctRe = /[.,;:!?)\]]+$/
 
 export const URLAutoLink: InlineParser = {
   name: "URLAutoLink",
+  startChars: "hfmtgdj",
   parse(cx: InlineContext, next: number, pos: number): number {
     // Check first character matches a supported protocol
     // h=104 (http/https), f=102 (ftp/file), m=109 (mailto), t=116 (tel), g=103 (geo), d=100 (data), j=106 (javascript)
@@ -2602,6 +2521,7 @@ export const URLAutoLink: InlineParser = {
 
 export const ConditionalSyntax: InlineParser = {
   name: "ConditionalSyntax",
+  startChars: "<",
   parse(cx: InlineContext, next: number, pos: number): number {
     // Match <% at current position
     if (next !== Ch.LessThan) return -1

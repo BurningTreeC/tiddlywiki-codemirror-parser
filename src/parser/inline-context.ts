@@ -245,15 +245,14 @@ export class InlineContext {
    * Parse the text and return elements
    */
   parse(): readonly Element[] {
-    const parsers = this.parser.inlineParsers
     let pos = this.offset
 
     while (pos < this.end) {
       const next = this.char(pos)
       let matched = false
 
-      // Try each inline parser
-      for (const parser of parsers) {
+      // Try each inline parser that can start with this character
+      for (const parser of this.parser.inlineParsersFor(next)) {
         const result = parser.parse(this, next, pos)
         if (result >= 0) {
           pos = result

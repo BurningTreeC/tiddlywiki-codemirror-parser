@@ -1688,3 +1688,138 @@ export function parseMacroParams(paramsStr: string, offset: number): Element[] {
 
   return addMacroParamSeparatorMarks(elements, paramsStr, offset)
 }
+
+// ============================================================================
+// Tag Search
+// ============================================================================
+
+export interface TagMatch {
+  pos: number
+  name: string
+  isClose: boolean
+  isSelfClosing: boolean
+}
+
+// HTML void elements are always self-closing (don't need />)
+const voidElements = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr'])
+
+const conditionalTagRe = /^<%\s*(if|endif)\b/
+const closingTagRe = /^<\/([a-zA-Z$][a-zA-Z0-9\-$.]*)>/
+const openingTagRe = /^<([a-zA-Z$][a-zA-Z0-9\-$.]*)(?=[\s>/])/
+
+/** Skip a quoted string that starts at pos */
+function skipQuoted(text: string, pos: number): number {
+  const quote = text[pos]
+  pos++
+  while (pos < text.length && text[pos] !== quote) {
+    if (text[pos] === '\\') pos++
+    pos++
+  }
+  return pos + 1
+}
+
+/**
+ * Check if an opening tag ends with "/>", where pos is the position after the tag name
+ */
+function endsSelfClosing(text: string, pos: number): boolean {
+  let macroDepth = 0, transcludeDepth = 0, filterRunDepth = 0
+  while (pos < text.length) {
+    switch (text.charCodeAt(pos)) {
+      case Ch.LeftBrace:
+        if (text.startsWith("{{{", pos)) { filterRunDepth++; pos += 3; continue }
+        if (text.startsWith("{{", pos)) { transcludeDepth++; pos += 2; continue }
+        break
+      case Ch.RightBrace:
+        if (text.startsWith("}}}", pos)) {
+          if (filterRunDepth > 0) { filterRunDepth--; pos += 3; continue }
+        } else if (transcludeDepth > 0 && text.startsWith("}}", pos)) { transcludeDepth--; pos += 2; continue }
+        break
+      case Ch.LessThan:
+        if (text.startsWith("<<", pos)) { macroDepth++; pos += 2; continue }
+        break
+      case Ch.DoubleQuote:
+      case Ch.Apostrophe:
+        pos = skipQuoted(text, pos)
+        continue
+      case Ch.Slash:
+        if (text.startsWith("/>", pos) && macroDepth === 0 && transcludeDepth === 0 && filterRunDepth === 0) return true
+        break
+      case Ch.GreaterThan:
+        if (macroDepth > 0 && text.startsWith(">>", pos)) { macroDepth--; pos += 2; continue }
+        if (macroDepth === 0 && transcludeDepth === 0 && filterRunDepth === 0) return false
+        break
+    }
+    pos++
+  }
+  return false
+}
+
+/**
+ * Visit the opening and closing tags in a text, until visit() returns true.
+ * Leaves out what only looks like a tag, eg: variables in filters, and tags inside of conditionals.
+ */
+export function forEachTag(text: string, visit: (tag: TagMatch) => boolean): void {
+  let filterDepth = 0      // [...]
+  let filterRunDepth = 0   // {{{...}}}
+  let transcludeDepth = 0  // {{...}}
+  let macroDepth = 0       // <<...>>
+  let conditionalDepth = 0 // <%if%>...<%endif%>
+  let pos = 0
+
+  while (pos < text.length) {
+    switch (text.charCodeAt(pos)) {
+      case Ch.LeftBrace:
+        if (text.startsWith("{{{", pos)) { filterRunDepth++; pos += 3; continue }
+        if (text.startsWith("{{", pos)) { transcludeDepth++; pos += 2; continue }
+        break
+      case Ch.RightBrace:
+        if (text.startsWith("}}}", pos)) {
+          if (filterRunDepth > 0) { filterRunDepth--; pos += 3; continue }
+        } else if (transcludeDepth > 0 && text.startsWith("}}", pos)) { transcludeDepth--; pos += 2; continue }
+        break
+      case Ch.LeftBracket:
+        filterDepth++
+        break
+      case Ch.RightBracket:
+        if (filterDepth > 0) filterDepth--
+        break
+      case Ch.DoubleQuote:
+      case Ch.Apostrophe:
+        pos = skipQuoted(text, pos)
+        continue
+      case Ch.GreaterThan:
+        if (macroDepth > 0 && text.startsWith(">>", pos)) { macroDepth--; pos += 2; continue }
+        break
+      case Ch.LessThan: {
+        const rest = text.slice(pos)
+        // <%if opens, <%endif%> closes (<%else%> and <%elseif%> continue same level)
+        const conditional = conditionalTagRe.exec(rest)
+        if (conditional) {
+          if (conditional[1] === "if") conditionalDepth++
+          else if (conditionalDepth > 0) conditionalDepth--
+          pos += 2
+          continue
+        }
+        if (rest.startsWith("<<")) { macroDepth++; pos += 2; continue }
+        // Only look for tags when NOT inside filter/transclusion/macro/conditional contexts
+        if (filterDepth > 0 || filterRunDepth > 0 || transcludeDepth > 0 || macroDepth > 0 || conditionalDepth > 0) break
+
+        const close = closingTagRe.exec(rest)
+        if (close) {
+          if (visit({ pos, name: close[1], isClose: true, isSelfClosing: false })) return
+          pos += close[0].length
+          continue
+        }
+        const open = openingTagRe.exec(rest)
+        if (open) {
+          const isSelfClosing = voidElements.has(open[1].toLowerCase()) || endsSelfClosing(text, pos + open[0].length)
+          if (visit({ pos, name: open[1], isClose: false, isSelfClosing })) return
+          pos += open[0].length
+          continue
+        }
+        break
+      }
+    }
+    pos++
+  }
+}

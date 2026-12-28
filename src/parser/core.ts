@@ -15,6 +15,7 @@ export enum Ch {
   CarriageReturn = 13,
   Backslash = 92,
   Exclamation = 33,
+  DoubleQuote = 34,
   Hash = 35,
   Dollar = 36,
   Percent = 37,
@@ -278,6 +279,8 @@ export interface LeafBlockParser {
  */
 export interface InlineParser {
   name: string
+  /** The characters that this syntax can start with. Without it, the parser is called for every character. */
+  startChars?: string
   parse(cx: InlineContext, next: number, pos: number): number
   before?: string
   after?: string
@@ -297,7 +300,7 @@ export interface PragmaParser {
  * Result of block parsing:
  * - false: didn't match
  * - true: consumed a leaf block
- * - null: started a composite block
+ * - null: the context is already where parsing goes on, see BlockContext.continueAt()
  */
 export type BlockResult = boolean | null
 

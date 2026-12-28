@@ -307,6 +307,8 @@ export class TiddlyWikiParser extends Parser {
   readonly inlineParsers: readonly InlineParser[]
   private wrapFn?: ParseWrapper
   private inlineCache = new InlineCache()
+  private inlineParsersByChar = new Map<number, readonly InlineParser[]>()
+  private nestedParser: TiddlyWikiParser | null = null
 
   constructor(
     nodeSet?: NodeSet,
@@ -397,6 +399,33 @@ export class TiddlyWikiParser extends Parser {
   }
 
   /**
+   * Get the inline parsers for syntax that can start with a character
+   */
+  inlineParsersFor(char: number): readonly InlineParser[] {
+    let parsers = this.inlineParsersByChar.get(char)
+    if (!parsers) {
+      const text = String.fromCharCode(char)
+      parsers = this.inlineParsers.filter(p => p.startChars === undefined || p.startChars.includes(text))
+      this.inlineParsersByChar.set(char, parsers)
+    }
+    return parsers
+  }
+
+  /**
+   * Parse a part of a document, eg: the content of a widget, as a document of its own.
+   *
+   * The nodes are copied into the outer document, and code blocks get their nested languages there.
+   * That's why this doesn't use the parse wrapper.
+   */
+  parseNested(text: string): Tree {
+    if (!this.wrapFn) return this.parse(text)
+    if (!this.nestedParser) {
+      this.nestedParser = new TiddlyWikiParser(this.nodeSet, this.pragmaParsers, this.blockParsers, this.inlineParsers)
+    }
+    return this.nestedParser.parse(text)
+  }
+
+  /**
    * Parse inline content
    */
   parseInline(text: string, offset: number): readonly Element[] {
@@ -419,7 +448,7 @@ export class TiddlyWikiParser extends Parser {
     if (!text.trim()) return []
 
     // Parse the text as a full document
-    const tree = this.parse(text)
+    const tree = this.parseNested(text)
 
     // Extract elements from the tree
     return this.extractElementsFromTree(tree, offset)
