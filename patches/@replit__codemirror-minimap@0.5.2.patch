@@ -1,5 +1,5 @@
 diff --git a/dist/index.js b/dist/index.js
-index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..17483ba418ced47e84f5ee03badaa8e1e407a8ba 100644
+index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..2845b5bdc3308b6a7e8b8e3ffc2c470d174057c4 100644
 --- a/dist/index.js
 +++ b/dist/index.js
 @@ -2,7 +2,7 @@
@@ -11,12 +11,93 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..17483ba418ced47e84f5ee03badaa8e1
  import { highlightTree } from '@lezer/highlight';
  import { TreeFragment } from '@lezer/common';
  
-@@ -87,6 +87,94 @@
+@@ -87,6 +87,190 @@
      },
  });
  const SCALE = Scale.PixelMultiplier * Scale.SizeRatio;
 +// Firefox can't draw on a canvas taller than about 65000px, eg: 2000 lines in an auto-height editor
 +const MaxCanvasHeight = 32767;
++
++/**
++ * How far the text is scrolled, and how much of it is visible. An auto-height
++ * editor doesn't scroll itself, the page around it does, so there the browser
++ * window takes the place of the editor's scroller.
++ */
++function getEditorScroll(view) {
++    const { scrollTop, clientHeight, scrollHeight } = view.scrollDOM;
++    if (scrollHeight > clientHeight + 1) {
++        return { inPage: false, scrollTop, clientHeight, scrollHeight, pageTop: scrollTop, visibleFrom: scrollTop, visibleTo: scrollTop + clientHeight };
++    }
++    const { innerHeight } = view.dom.ownerDocument.defaultView;
++    const pageHeight = Math.min(clientHeight, innerHeight);
++    const top = -view.scrollDOM.getBoundingClientRect().top;
++    return {
++        inPage: true,
++        scrollTop: Math.min(Math.max(0, top), clientHeight - pageHeight),
++        clientHeight: pageHeight,
++        scrollHeight: clientHeight,
++        pageTop: top,
++        // Less than a page while something above or below the editor is on screen
++        visibleFrom: Math.max(0, top),
++        visibleTo: Math.min(clientHeight, top + innerHeight),
++    };
++}
++function setEditorScroll(view, scrollTop) {
++    if (!getEditorScroll(view).inPage) {
++        view.scrollDOM.scrollTop = scrollTop;
++        return;
++    }
++    const { body, documentElement, defaultView } = view.dom.ownerDocument;
++    let scroller = view.dom.parentElement;
++    while (scroller && scroller !== body && scroller !== documentElement &&
++        !(scroller.scrollHeight > scroller.clientHeight && /auto|scroll/.test(defaultView.getComputedStyle(scroller).overflowY))) {
++        scroller = scroller.parentElement;
++    }
++    const target = scroller && scroller !== body && scroller !== documentElement ? scroller : defaultView;
++    // 'instant' keeps up with the pointer when the page has CSS scroll-behavior: smooth
++    target.scrollBy({ top: scrollTop + view.scrollDOM.getBoundingClientRect().top, behavior: "instant" });
++}
++
++/**
++ * Where the overlay is after the pointer has put it somewhere, by view. Usually
++ * its place follows from the scroll position, but then a click or the start of a
++ * drag would move it away from the pointer.
++ *   - place:   screen px from the highest place that the minimap can have, which is
++ *              the top of the window if the page scrolls
++ *   - pageTop: the scroll position that belongs to that place
++ */
++const heldOverlays = new WeakMap();
++/**
++ * Let a held overlay follow a scroll that doesn't come from the pointer: it moves
++ * by the same share of the rest of its way, so it still arrives at both ends.
++ */
++function updateHeldOverlay(view, scroll, maxPlace) {
++    const held = heldOverlays.get(view);
++    if (!held || held.active || held.pageTop === scroll.pageTop) {
++        return held;
++    }
++    const maxScroll = scroll.scrollHeight - scroll.clientHeight, before = held.pageTop, now = scroll.pageTop;
++    if (now <= 0 || now >= maxScroll || before >= maxScroll) {
++        heldOverlays.delete(view);
++        return undefined;
++    }
++    if (now > before) {
++        held.place += (maxPlace - held.place) * (now - before) / (maxScroll - before);
++    }
++    else {
++        held.place -= held.place * (before - now) / before;
++    }
++    held.pageTop = now;
++    return held;
++}
++/**
++ * The scroll position that shows the start of the tiddler with its title, which is
++ * above the text and therefore negative.
++ */
++function getTiddlerStart(view) {
++    const frame = view.dom.closest(".tc-tiddler-frame");
++    return frame ? Math.min(0, frame.getBoundingClientRect().top - view.scrollDOM.getBoundingClientRect().top) : 0;
++}
 +
 +/**
 + * Geometry mapping between the editor's real layout and the minimap canvas.
@@ -39,11 +120,18 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..17483ba418ced47e84f5ee03badaa8e1
 +    // A line of `lh` editor px is drawn `lh / SizeRatio` canvas units tall, so
 +    // the editor-px -> canvas-units vertical scale is simply 1 / SizeRatio.
 +    const scale = 1 / SizeRatio;
-+    const { scrollTop, clientHeight, scrollHeight } = view.scrollDOM;
++    const scroll = getEditorScroll(view);
++    const { inPage, scrollTop, clientHeight, scrollHeight, pageTop, visibleFrom, visibleTo } = scroll;
 +    const contentHeight = view.contentHeight || scrollHeight;
-+    const domHeight = view.dom.getBoundingClientRect().height;
 +    const totalCanvas = contentHeight * scale;
-+    const canvasHeight = Math.min(domHeight * PixelMultiplier, Math.ceil(totalCanvas), MaxCanvasHeight);
++    const domHeight = inPage ? clientHeight : view.dom.getBoundingClientRect().height;
++    const maxPlace = domHeight - clientHeight * scale / PixelMultiplier;
++    const held = updateHeldOverlay(view, scroll, maxPlace);
++    // While something above the editor is on screen, the minimap starts below it
++    const overlayTop = held ? Math.max(0, held.place - (inPage ? Math.max(0, -pageTop) : 0)) : 0;
++    // Above the text is an empty space if the overlay is held lower than the text
++    const spaceAbove = held ? Math.max(0, overlayTop * PixelMultiplier - visibleFrom * scale) : 0;
++    const canvasHeight = Math.min(domHeight * PixelMultiplier, Math.ceil(totalCanvas + spaceAbove), MaxCanvasHeight);
 +    const maxScroll = Math.max(1, scrollHeight - clientHeight);
 +    let percent = scrollTop / maxScroll;
 +    if (!isFinite(percent) || percent < 0) {
@@ -55,11 +143,19 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..17483ba418ced47e84f5ee03badaa8e1
 +    // When the document is taller than the minimap canvas the minimap itself
 +    // scrolls; canvasTop is how far (canvas units) the drawn content is shifted
 +    // up. Otherwise everything fits and there is no shift.
-+    const canvasTop = totalCanvas > canvasHeight
-+        ? percent * (totalCanvas - canvasHeight)
-+        : 0;
++    const canvasTop = held
++        ? visibleFrom * scale - overlayTop * PixelMultiplier
++        : percent * Math.max(0, totalCanvas - canvasHeight);
 +    return {
 +        scale,
++        inPage,
++        domHeight,
++        pageTop,
++        held,
++        overlayTop,
++        maxPlace,
++        visibleFrom,
++        visibleTo,
 +        scrollTop,
 +        clientHeight,
 +        scrollHeight,
@@ -106,7 +202,7 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..17483ba418ced47e84f5ee03badaa8e1
  const OverlayView = /*@__PURE__*/ViewPlugin.fromClass(class {
      constructor(view) {
          this.view = view;
-@@ -99,10 +187,17 @@
+@@ -99,10 +283,17 @@
          this.container = crelt("div", { class: "cm-minimap-overlay-container" });
          this.dom = crelt("div", { class: "cm-minimap-overlay" });
          this.container.appendChild(this.dom);
@@ -128,7 +224,7 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..17483ba418ced47e84f5ee03badaa8e1
          // Attach the overlay elements to the minimap
          const inner = view.dom.querySelector(".cm-minimap-inner");
          if (inner) {
-@@ -112,12 +207,20 @@
+@@ -112,12 +303,20 @@
          this.computeShowOverlay();
          this.computeHeight();
          this.computeTop();
@@ -152,7 +248,7 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..17483ba418ced47e84f5ee03badaa8e1
              this.container.remove();
          }
      }
-@@ -133,33 +236,54 @@
+@@ -133,33 +332,53 @@
          }
          if (now) {
              this.computeShowOverlay();
@@ -171,7 +267,7 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..17483ba418ced47e84f5ee03badaa8e1
 +        this.computeTop();
 +    }
 +    computeTop() {
-+        if (this._isDragging || !this.dom) {
++        if (!this.dom) {
 +            return;
 +        }
 +        const m = getMinimapMetrics(this.view);
@@ -185,8 +281,8 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..17483ba418ced47e84f5ee03badaa8e1
 +        // box lines up with the text drawn in the minimap regardless of wrapping:
 +        // a viewport full of one heavily-wrapped line yields a tall box, just as
 +        // that line occupies many rows in the editor.
-+        const topCanvas = m.scrollTop * m.scale - m.canvasTop;
-+        const heightCanvas = m.clientHeight * m.scale;
++        const topCanvas = m.held ? m.overlayTop * m.PixelMultiplier : m.visibleFrom * m.scale - m.canvasTop;
++        const heightCanvas = (m.visibleTo - m.visibleFrom) * m.scale;
 +        this.dom.style.top = Math.max(0, topCanvas) / m.PixelMultiplier + "px";
 +        this.dom.style.height = Math.max(1, heightCanvas) / m.PixelMultiplier + "px";
      }
@@ -204,27 +300,35 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..17483ba418ced47e84f5ee03badaa8e1
 -            const top = Math.min(topForOverflowing, topForNonOverflowing);
 -            this.dom.style.top = top + "px";
 +    /**
-+     * Scrolls only the editor's own scroller so the given editor-space Y is at
-+     * the top ("start") or centre ("center") of the viewport. Sets
-+     * scrollDOM.scrollTop directly instead of using EditorView.scrollIntoView,
-+     * which also scrolls ancestor scrollers and makes the whole page jump.
++     * Scrolls so the given editor-space Y is at the top ("start") or centre
++     * ("center") of the viewport. EditorView.scrollIntoView would scroll all
++     * ancestors, which makes the page jump around a fixed-height editor.
 +     */
 +    scrollEditorToY(editorY, align) {
-+        const scrollDOM = this.view.scrollDOM;
-+        const clientHeight = scrollDOM.clientHeight;
-+        const maxScroll = Math.max(0, scrollDOM.scrollHeight - clientHeight);
++        const { clientHeight, scrollHeight } = getEditorScroll(this.view);
++        const maxScroll = Math.max(0, scrollHeight - clientHeight);
 +        let top = align === "center" ? editorY - clientHeight / 2 : editorY;
-+        if (!isFinite(top) || top < 0) {
-+            top = 0;
++        const start = getEditorScroll(this.view).inPage ? getTiddlerStart(this.view) : 0;
++        if (!isFinite(top) || top < start) {
++            top = start;
          }
 +        if (top > maxScroll) {
 +            top = maxScroll;
 +        }
-+        scrollDOM.scrollTop = top;
++        setEditorScroll(this.view, top);
      }
      computeShowOverlay() {
          if (!this.container) {
-@@ -180,12 +304,13 @@
+@@ -172,7 +391,7 @@
+         else {
+             this.container.classList.remove("cm-minimap-overlay-mouse-over");
+         }
+-        const { clientHeight, scrollHeight } = this.view.scrollDOM;
++        const { clientHeight, scrollHeight } = getEditorScroll(this.view);
+         if (clientHeight === scrollHeight) {
+             this.container.classList.add("cm-minimap-overlay-off");
+         }
+@@ -180,96 +399,97 @@
              this.container.classList.remove("cm-minimap-overlay-off");
          }
      }
@@ -240,9 +344,29 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..17483ba418ced47e84f5ee03badaa8e1
 +        if (event.button > 0 || event.isPrimary === false) {
              return;
          }
-         // If target is the overlay start dragging
-@@ -196,26 +321,40 @@
-             this.container.classList.add("cm-minimap-overlay-active");
+-        // If target is the overlay start dragging
+         const { clientY, target } = event;
+-        if (target === this.dom) {
+-            this._dragStartY = event.clientY;
+-            this._isDragging = true;
+-            this.container.classList.add("cm-minimap-overlay-active");
++        const m = getMinimapMetrics(this.view);
++        const overlay = this.dom.getBoundingClientRect();
++        const minimapTop = this.container.getBoundingClientRect().top;
++        const onOverlay = target === this.dom;
++        // The pointer keeps its place in the overlay while it drags
++        this._grabOffset = onOverlay ? clientY - overlay.top : m.clientHeight * m.scale / m.PixelMultiplier / 2;
++        this._dragY = clientY;
++        this._isDragging = true;
++        this.container.classList.add("cm-minimap-overlay-active");
++        const origin = m.inPage ? 0 : minimapTop;
++        heldOverlays.set(this.view, {
++            active: true,
++            origin,
++            place: Math.max(0, onOverlay ? overlay.top - origin : clientY - this._grabOffset - origin),
++            pageTop: m.pageTop,
++        });
++        if (onOverlay) {
              return;
          }
 -        // Updates the scroll position of the EditorView based on the
@@ -255,38 +379,39 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..17483ba418ced47e84f5ee03badaa8e1
 -        const visibleTop = visibleRange * scrollRatio;
 -        const top = Math.max(0, scrollTop - visibleTop);
 -        this.view.scrollDOM.scrollTop = top + deltaY - clientHeight / 2;
-+        // Jump so the clicked minimap position maps to the same proportional
-+        // position in the document, centring the viewport (overlay) on the
-+        // click. This mirrors the drag handler's full-document mapping: a click
-+        // lands exactly where you point - clicking near the bottom of the
-+        // minimap goes to the bottom of the document - instead of only nudging
-+        // within the slice the minimap currently draws when the document is long
-+        // enough that the minimap itself windows.
-+        const m = getMinimapMetrics(this.view);
-+        const screenY = clientY - this.container.getBoundingClientRect().top;
-+        const minimapScreenHeight = m.canvasHeight / m.PixelMultiplier;
-+        const contentScreenHeight = m.totalCanvas / m.PixelMultiplier;
-+        const visibleScreenHeight = Math.min(minimapScreenHeight, contentScreenHeight);
-+        const overlayHeight = this.dom.getBoundingClientRect().height;
-+        const maxTop = Math.max(1, visibleScreenHeight - overlayHeight);
-+        let overlayTop = screenY - overlayHeight / 2;
-+        if (!isFinite(overlayTop) || overlayTop < 0) {
-+            overlayTop = 0;
-+        }
-+        if (overlayTop > maxTop) {
-+            overlayTop = maxTop;
-+        }
-+        const fraction = overlayTop / maxTop;
-+        this.view.scrollDOM.scrollTop = fraction * m.maxScroll;
-+        this.dom.style.top = overlayTop + "px";
++        // Go to the text under the pointer. The minimap of a long document shows
++        // only a part of it, so the position in the minimap isn't the position in
++        // the document.
++        const screenY = clientY - minimapTop;
++        const { from } = this.view.lineBlockAtHeight(minimapScreenYToEditorY(m, screenY));
++        // The heights of lines that were never on screen are estimates, so
++        // centre the line again when the editor has measured them
++        const centerLine = (repeat) => {
++            const block = this.view.lineBlockAt(Math.min(from, this.view.state.doc.length));
++            this.scrollEditorToY(block.top + block.height / 2, "center");
++            if (repeat > 0) {
++                requestAnimationFrame(() => {
++                    // Don't pull the text back when a drag has started
++                    if (this._dragY === clientY) {
++                        centerLine(repeat - 1);
++                    }
++                });
++            }
++        };
++        centerLine(3);
      }
 -    onMouseUp(_event) {
 -        // Stop dragging on mouseup
 +    onPointerUp(_event) {
 +        // Stop dragging on pointerup / pointercancel
          if (this._isDragging && this.container) {
-             this._dragStartY = undefined;
+-            this._dragStartY = undefined;
              this._isDragging = false;
++            const held = heldOverlays.get(this.view);
++            if (held) {
++                held.active = false;
++                held.pageTop = getEditorScroll(this.view).pageTop;
++            }
              this.container.classList.remove("cm-minimap-overlay-active");
          }
      }
@@ -295,33 +420,58 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..17483ba418ced47e84f5ee03badaa8e1
          if (!this._isDragging || !this.dom) {
              return;
          }
-@@ -251,25 +390,28 @@
-             (atBottom && event.clientY > canvasAbsBot)) {
+         event.preventDefault();
+         event.stopPropagation();
+-        // Without an existing position, we're just beginning to drag.
+-        if (!this._dragStartY) {
+-            this._dragStartY = event.clientY;
++        const m = getMinimapMetrics(this.view);
++        const { held, maxPlace, pageTop } = m;
++        if (!held || event.clientY === this._dragY) {
              return;
+         }
+-        const deltaY = event.clientY - this._dragStartY;
+-        const movingUp = deltaY < 0;
+-        const movingDown = deltaY > 0;
+-        // Update drag position for the next tick
+-        this._dragStartY = event.clientY;
+-        const canvasHeight = this.dom.getBoundingClientRect().height;
+-        const canvasAbsTop = this.dom.getBoundingClientRect().y;
+-        const canvasAbsBot = canvasAbsTop + canvasHeight;
+-        const canvasRelTopDouble = parseFloat(this.dom.style.top);
+-        const scrollPosition = this.view.scrollDOM.scrollTop;
+-        const editorHeight = this.view.scrollDOM.clientHeight;
+-        const contentHeight = this.view.scrollDOM.scrollHeight;
+-        const atTop = scrollPosition === 0;
+-        const atBottom = Math.round(scrollPosition) >= Math.round(contentHeight - editorHeight);
+-        // We allow over-dragging past the top/bottom, but the overlay just sticks
+-        // to the top or bottom of its range. These checks prevent us from immediately
+-        // moving the overlay when the drag changes direction. We should wait until
+-        // the cursor has returned to, and begun to pass the bottom/top of the range
+-        if ((atTop && movingUp) || (atTop && event.clientY < canvasAbsTop)) {
+-            return;
++        this._dragY = event.clientY;
++        if (held.dragStart === undefined) {
++            held.dragStart = { place: held.place, pageTop };
+         }
+-        if ((atBottom && movingDown) ||
+-            (atBottom && event.clientY > canvasAbsBot)) {
+-            return;
++        const { place, pageTop: dragPageTop } = held.dragStart;
++        held.place = Math.min(Math.max(0, event.clientY - this._grabOffset - held.origin), maxPlace);
++        // Spread the text on each side of the start over the way on that side. So
++        // the drag starts without a jump, reaches both ends, and moving back to
++        // the start restores the position.
++        if (held.place > place) {
++            const maxScroll = m.scrollHeight - m.clientHeight;
++            setEditorScroll(this.view, dragPageTop + (maxScroll - dragPageTop) * (held.place - place) / (maxPlace - place));
          }
 -        // Set view scroll directly
 -        const scrollHeight = this.view.scrollDOM.scrollHeight;
 -        const clientHeight = this.view.scrollDOM.clientHeight;
 -        const maxTopNonOverflowing = (scrollHeight - clientHeight) / SCALE;
 -        const maxTopOverflowing = clientHeight - clientHeight / SCALE;
-+        // Map the dragged overlay position to an editor scroll position. The
-+        // overlay can travel from the top of the minimap to (minimap height -
-+        // overlay height); that fraction maps directly onto the editor's pixel
-+        // scroll range (which already accounts for wrapped lines). Driving the
-+        // scroll from the fraction - rather than from canvasTop, which itself
-+        // depends on the scroll - avoids a feedback loop during the drag.
-+        const m = getMinimapMetrics(this.view);
-+        const minimapScreenHeight = m.canvasHeight / m.PixelMultiplier;
-+        // When the document is short the drawn text fills only the top portion of
-+        // the minimap (totalCanvas < canvasHeight); the overlay must travel within
-+        // that drawn region, not the full minimap height, or the box detaches from
-+        // the text and the scroll position desyncs. Clamp the travel range to the
-+        // lesser of the minimap height and the content's drawn height.
-+        const contentScreenHeight = m.totalCanvas / m.PixelMultiplier;
-+        const visibleScreenHeight = Math.min(minimapScreenHeight, contentScreenHeight);
-+        const overlayHeight = this.dom.getBoundingClientRect().height;
-+        const maxTop = Math.max(1, visibleScreenHeight - overlayHeight);
-         const change = canvasRelTopDouble + deltaY;
+-        const change = canvasRelTopDouble + deltaY;
 -        /**
 -         * ScrollPosOverflowing is calculated by:
 -         * - Calculating the offset (change) relative to the total height of the container
@@ -335,14 +485,15 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..17483ba418ced47e84f5ee03badaa8e1
 -        // view.scrollDOM truncates if out of bounds. We need to mimic that behavior here with min/max guard
 -        const top = Math.min(Math.max(0, change), Math.min(maxTopOverflowing, maxTopNonOverflowing));
 -        this.dom.style.top = top + "px";
-+        const clampedTop = Math.min(Math.max(0, change), maxTop);
-+        const fraction = clampedTop / maxTop;
-+        this.view.scrollDOM.scrollTop = fraction * m.maxScroll;
-+        this.dom.style.top = clampedTop + "px";
++        else {
++            const start = m.inPage ? getTiddlerStart(this.view) : 0;
++            setEditorScroll(this.view, dragPageTop - Math.max(0, dragPageTop - start) * (place - held.place) / Math.max(1, place));
++        }
++        this.computeTop();
      }
      destroy() {
          this.remove();
-@@ -692,18 +834,23 @@
+@@ -692,18 +912,23 @@
          if (this.themeChanged()) {
              this._fontInfoMap.clear();
          }
@@ -377,19 +528,34 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..17483ba418ced47e84f5ee03badaa8e1
          this._previousTree = tree;
          /* Highlight the document, and store the text and tags for each line */
          const highlighter = {
-@@ -1066,8 +1213,9 @@
+@@ -1028,6 +1253,7 @@
+         if (this.dom) {
+             this.dom.remove();
+         }
++        this.view.scrollDOM.style.overflow = "";
+     }
+     update(update) {
+         const prev = update.startState.facet(showMinimap);
+@@ -1064,10 +1290,15 @@
+         this.dom.style.width = this.getWidth() + "px";
+         this.canvas.style.maxWidth = this.getWidth() + "px";
          this.canvas.width = this.getWidth() * Scale.PixelMultiplier;
-         const domHeight = this.view.dom.getBoundingClientRect().height;
+-        const domHeight = this.view.dom.getBoundingClientRect().height;
++        const { canvasHeight, domHeight, inPage } = getMinimapMetrics(this.view);
++        // Stay in the browser window while the page scrolls; that needs an
++        // editor without a scroller of its own
++        this.view.scrollDOM.style.overflow = inPage ? "visible" : "";
++        this.inner.style.position = inPage ? "sticky" : "";
++        this.inner.style.height = inPage ? domHeight + "px" : "";
          this.inner.style.minHeight = domHeight + "px";
 -        this.canvas.height = domHeight * Scale.PixelMultiplier;
 -        this.canvas.style.height = domHeight + "px";
-+        const { canvasHeight } = getMinimapMetrics(this.view);
 +        this.canvas.height = canvasHeight;
 +        this.canvas.style.height = canvasHeight / Scale.PixelMultiplier + "px";
          const context = this.canvas.getContext("2d");
          if (!context) {
              return;
-@@ -1075,12 +1223,43 @@
+@@ -1075,12 +1306,43 @@
          context.clearRect(0, 0, this.canvas.width, this.canvas.height);
          /* We need to get the correct font dimensions before this to measure characters */
          const { charWidth, lineHeight } = this.text.measure(context);
@@ -437,7 +603,7 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..17483ba418ced47e84f5ee03badaa8e1
              const drawContext = {
                  offsetX: 0,
                  offsetY,
-@@ -1101,31 +1280,9 @@
+@@ -1101,31 +1363,9 @@
              this.text.drawLine(drawContext, i + 1);
              this.selection.drawLine(drawContext, i + 1);
              this.diagnostic.drawLine(drawContext, i + 1);
