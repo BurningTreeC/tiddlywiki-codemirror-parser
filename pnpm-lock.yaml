@@ -5,7 +5,7 @@ settings:
   excludeLinksFromLockfile: false
 
 patchedDependencies:
-  '@replit/codemirror-minimap@0.5.2': 8dbd1e722007f28b02da8e07a3e3896c80742441db9dbb9d1b2b366d570fc344
+  '@replit/codemirror-minimap@0.5.2': e77ae89bf9b2ac71f0cd721fc019e9ab869e2b3139236c84baa67327d9a16c44
 
 importers:
 
@@ -107,7 +107,7 @@ importers:
         version: 6.1.0(@codemirror/autocomplete@6.20.4)(@codemirror/commands@6.11.2)(@codemirror/search@6.7.3)(@codemirror/state@6.7.6)(@codemirror/view@6.44.5)
       '@replit/codemirror-minimap':
         specifier: ^0.5.2
-        version: 0.5.2(patch_hash=8dbd1e722007f28b02da8e07a3e3896c80742441db9dbb9d1b2b366d570fc344)(@codemirror/language@6.13.1)(@codemirror/lint@6.9.8)(@codemirror/state@6.7.6)(@codemirror/view@6.44.5)(@lezer/common@1.5.7)(@lezer/highlight@1.2.5)
+        version: 0.5.2(patch_hash=e77ae89bf9b2ac71f0cd721fc019e9ab869e2b3139236c84baa67327d9a16c44)(@codemirror/language@6.13.1)(@codemirror/lint@6.9.8)(@codemirror/state@6.7.6)(@codemirror/view@6.44.5)(@lezer/common@1.5.7)(@lezer/highlight@1.2.5)
       '@replit/codemirror-vim':
         specifier: ^6.4.0
         version: 6.4.0(@codemirror/commands@6.11.2)(@codemirror/language@6.13.1)(@codemirror/search@6.7.3)(@codemirror/state@6.7.6)(@codemirror/view@6.44.5)
@@ -1708,7 +1708,7 @@ snapshots:
       '@codemirror/state': 6.7.6
       '@codemirror/view': 6.44.5
 
-  '@replit/codemirror-minimap@0.5.2(patch_hash=8dbd1e722007f28b02da8e07a3e3896c80742441db9dbb9d1b2b366d570fc344)(@codemirror/language@6.13.1)(@codemirror/lint@6.9.8)(@codemirror/state@6.7.6)(@codemirror/view@6.44.5)(@lezer/common@1.5.7)(@lezer/highlight@1.2.5)':
+  '@replit/codemirror-minimap@0.5.2(patch_hash=e77ae89bf9b2ac71f0cd721fc019e9ab869e2b3139236c84baa67327d9a16c44)(@codemirror/language@6.13.1)(@codemirror/lint@6.9.8)(@codemirror/state@6.7.6)(@codemirror/view@6.44.5)(@lezer/common@1.5.7)(@lezer/highlight@1.2.5)':
     dependencies:
       '@codemirror/language': 6.13.1
       '@codemirror/lint': 6.9.8
