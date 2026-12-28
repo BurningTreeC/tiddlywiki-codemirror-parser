@@ -625,6 +625,9 @@ export const headerIndent = foldService.of((state: any, start: any, end: any) =>
  * Allows folding from <%if%> to matching <%endif%> when they're inline (not ConditionalBlock)
  */
 export const inlineConditionalFold = foldService.of((state: any, lineStart: any, lineEnd: any) => {
+  // The gutter asks for every visible line, and the search below walks the tree from the document start
+  if (!state.doc.sliceString(lineStart, lineEnd).includes("<%")) return null
+
   const tree = syntaxTree(state)
   const doc = state.doc
 
