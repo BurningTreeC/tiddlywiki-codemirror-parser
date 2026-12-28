@@ -4,7 +4,7 @@
  * Handles block-level parsing following the Lezer Markdown architecture.
  */
 
-import { Tree, TreeBuffer, TreeCursor, NodeSet, NodeProp, Input, TreeFragment, PartialParse } from "@lezer/common"
+import { Tree, TreeBuffer, NodeSet, NodeProp, NodeType, Input, TreeFragment, PartialParse } from "@lezer/common"
 import { Type, CompositeBlockTypes } from "./types"
 import {
   Line, Element, elt, CompositeBlock, LeafBlock,
@@ -42,6 +42,62 @@ class Buffer {
   }
 }
 
+/** What a later parse has to know before it can reuse a top-level block */
+interface BlockInfo {
+  parser: TiddlyWikiParser
+  /** Pragmas and other blocks can start with the same text, eg: "\\define" after a paragraph */
+  pragma: boolean
+  /** Distance from the block start to the line after the block */
+  next: number
+  /** Distance from the block start to the last character that can change the block */
+  reach: number
+}
+
+const blockInfo = new NodeProp<BlockInfo>({ perNode: true })
+
+/** Find the reusable block that starts at pos, among the children of a document tree */
+function findBlock(tree: Tree, pos: number): Tree | null {
+  for (let i = 0; i < tree.children.length; i++) {
+    const child = tree.children[i], start = tree.positions[i]
+    if (start > pos) return null
+    if (!(child instanceof Tree) || child.type !== NodeType.none) continue
+    if (child.prop(blockInfo)) {
+      if (start === pos) return child
+    } else if (pos < start + child.length) {
+      // balance() groups the blocks of a long document
+      return findBlock(child, pos - start)
+    }
+  }
+  return null
+}
+
+/** Input that remembers how far the parser looked, because an edit up to there can change the current block */
+class TrackedInput implements Input {
+  reach = 0
+
+  constructor(private readonly input: Input, private readonly end: number) {}
+
+  /** Record a look at the text before pos; at the end of the document the parser also sees that nothing follows */
+  look(pos: number) {
+    this.reach = Math.max(this.reach, pos >= this.end ? this.end + 1 : pos)
+  }
+
+  get length(): number {
+    this.look(this.end)
+    return this.input.length
+  }
+
+  get lineChunks(): boolean { return this.input.lineChunks }
+
+  /** A chunk can be the whole document, so the caller has to call look() for the part it used */
+  chunk(from: number): string { return this.input.chunk(from) }
+
+  read(from: number, to: number): string {
+    this.look(to)
+    return this.input.read(from, to)
+  }
+}
+
 /**
  * BlockContext manages block-level parsing state
  */
@@ -53,10 +109,14 @@ export class BlockContext implements PartialParse {
   private dontInject = new Set<Tree>()
 
   // Fragment parsing (for incremental updates)
-  private fragments: readonly TreeFragment[] | null = null
+  private fragments: readonly TreeFragment[]
   private fragmentIndex = 0
-  private fragmentEnd = -1
   private to: number
+  readonly input: TrackedInput
+
+  // Finished parts of the document, with positions relative to its start
+  private blocks: Tree[] = []
+  private blockPositions: number[] = []
 
   lineStart: number = 0
   private lineEnd: number = 0
@@ -108,12 +168,14 @@ export class BlockContext implements PartialParse {
 
   constructor(
     readonly parser: TiddlyWikiParser,
-    readonly input: Input,
+    input: Input,
     fragments: readonly TreeFragment[],
     readonly ranges: readonly { from: number, to: number }[]
   ) {
     this.to = ranges[ranges.length - 1].to
-    this.fragments = fragments.length ? fragments : null
+    this.input = new TrackedInput(input, this.to)
+    // Old positions can't be mapped across the gaps between several ranges
+    this.fragments = ranges.length === 1 ? fragments : []
     ;(this.buf as any).nodeSet = parser.nodeSet
 
     // Initialize the document composite block
@@ -130,7 +192,10 @@ export class BlockContext implements PartialParse {
   get line(): Line { return this._line }
 
   /** Get the end position of the current parsing range */
-  get rangeEnd(): number { return this.to }
+  get rangeEnd(): number {
+    this.input.look(this.to)
+    return this.to
+  }
 
   get parsers(): readonly BlockParser[] {
     return this.parser.blockParsers
@@ -183,6 +248,7 @@ export class BlockContext implements PartialParse {
   nextLine(): boolean {
     this.lineStart = this.lineEnd
     if (this.lineStart >= this.to) {
+      this.input.look(this.to)
       this._atEnd = true
       return false
     }
@@ -197,6 +263,7 @@ export class BlockContext implements PartialParse {
    */
   skipToPosition(pos: number): boolean {
     if (pos >= this.to) {
+      this.input.look(this.to)
       this.lineStart = this.to
       this.lineEnd = this.to
       this._atEnd = true
@@ -215,7 +282,10 @@ export class BlockContext implements PartialParse {
    */
   peekLine(): string | null {
     const start = this.lineEnd
-    if (start >= this.to) return null
+    if (start >= this.to) {
+      this.input.look(this.to)
+      return null
+    }
     let end = this.findLineEnd(start)
     // Strip trailing newline
     if (end > start) {
@@ -235,6 +305,12 @@ export class BlockContext implements PartialParse {
    * lineEnd points to after the newline, but line.text excludes the newline
    */
   private findLineEnd(pos: number = this.lineEnd): number {
+    const end = this.scanLineEnd(pos)
+    this.input.look(end)
+    return end
+  }
+
+  private scanLineEnd(pos: number): number {
     let end = pos
     while (end < this.to) {
       // Reading one character at a time is slow on an editor document
@@ -358,10 +434,64 @@ export class BlockContext implements PartialParse {
 
     // Parse blocks until we run out of input
     while (!this.atEnd) {
-      this.parseBlock()
+      if (this._line.text.trim() === "") this.nextLine()
+      else if (!this.reuseBlock(false)) this.recordBlock(false, () => this.parseBlock())
     }
 
     return this.finishDocument()
+  }
+
+  /**
+   * Take over the block at the current line from the old tree, if no edit can have changed it
+   */
+  private reuseBlock(pragma: boolean): boolean {
+    const pos = this.lineStart
+    while (this.fragmentIndex < this.fragments.length && this.fragments[this.fragmentIndex].to <= pos) this.fragmentIndex++
+    const fragment = this.fragments[this.fragmentIndex]
+    if (!fragment || fragment.from > pos) return false
+
+    const block = findBlock(fragment.tree, pos + fragment.offset)
+    const info = block?.prop(blockInfo)
+    if (!block || !info || info.parser !== this.parser || info.pragma !== pragma) return false
+
+    const reach = pos + info.reach
+    const sameEnd = fragment.to === this.to && reach === this.to + 1
+    if (reach > fragment.to && !sameEnd) return false
+
+    this.finishElements()
+    this.blocks.push(block)
+    this.blockPositions.push(pos - this.ranges[0].from)
+    this.skipToPosition(pos + info.next)
+    return true
+  }
+
+  /**
+   * Parse one block and store its nodes as a subtree that a later parse can reuse
+   */
+  private recordBlock(pragma: boolean, parse: () => void) {
+    this.finishElements()
+    const start = this.lineStart
+    this.input.reach = 0
+    this.input.look(this.lineEnd)
+    parse()
+    this.finishElements(start, { parser: this.parser, pragma, next: this.lineStart - start, reach: this.input.reach - start })
+  }
+
+  /**
+   * Turn the elements in the buffer into a subtree of the document
+   */
+  private finishElements(start: number = this.ranges[0].from, info?: BlockInfo) {
+    if (!this.buf.content.length) return
+    const position = start - this.ranges[0].from
+    const { children, positions, length } = Tree.build({
+      buffer: this.buf.content,
+      nodeSet: this.parser.nodeSet,
+      topID: Type.Document,
+      start: position
+    })
+    this.blocks.push(new Tree(NodeType.none, children, positions, Math.max(length, info ? info.next : 0), info && [[blockInfo, info]]))
+    this.blockPositions.push(position)
+    this.buf.content = []
   }
 
   /**
@@ -478,19 +608,26 @@ export class BlockContext implements PartialParse {
         continue
       }
 
+      if (this.reuseBlock(true)) {
+        parsedAnyPragma = true
+        continue
+      }
+
       // Try each pragma parser
       let matched = false
-      for (const parser of this.pragmaParsers) {
-        const result = parser.parse(this, this._line)
-        if (result !== null) {
-          for (const elt of result) {
-            this.addElement(elt)
+      this.recordBlock(true, () => {
+        for (const parser of this.pragmaParsers) {
+          const result = parser.parse(this, this._line)
+          if (result !== null) {
+            for (const elt of result) {
+              this.addElement(elt)
+            }
+            matched = true
+            parsedAnyPragma = true
+            break
           }
-          matched = true
-          parsedAnyPragma = true
-          break
         }
-      }
+      })
 
       if (!matched) {
         // Unknown \something - skip and continue if more pragmas are coming
@@ -753,22 +890,8 @@ export class BlockContext implements PartialParse {
       this.finishContext()
     }
 
-    // Build tree from buffer content
-    const docBlock = this.stack[0]
-    const bufferContent = this.buf.content
-
-    if (bufferContent.length > 0) {
-      // Use Tree.build to properly interpret the buffer
-      const tree = Tree.build({
-        buffer: bufferContent,
-        nodeSet: this.parser.nodeSet,
-        topID: Type.Document,
-        length: this.to - docBlock.from
-      })
-      return tree
-    }
-
-    return docBlock.toTree(this.parser.nodeSet, this.to)
+    this.finishElements()
+    return new Tree(this.parser.nodeSet.types[Type.Document], this.blocks, this.blockPositions, this.to - this.ranges[0].from).balance()
   }
 
   // PartialParse interface
