@@ -266,6 +266,36 @@ function createNodeSet(): NodeSet {
   return new NodeSet(nodeTypes).extend(defaultStyleTags)
 }
 
+/** Copy elements to another position in the document */
+function moveElements(elements: readonly Element[], by: number): Element[] {
+  return elements.map(e => new Element(e.type, e.from + by, e.to + by, moveElements(e.children, by)))
+}
+
+/**
+ * Remembers parsed inline text, because an edit in a long list or table parses all of its lines again.
+ * Two generations keep the lines of the last parse without growing forever.
+ */
+class InlineCache {
+  private recent = new Map<string, { offset: number, elements: readonly Element[] }>()
+  private older = this.recent
+  private size = 0
+
+  get(text: string, offset: number, parse: () => readonly Element[]): readonly Element[] {
+    let entry = this.recent.get(text)
+    if (!entry) {
+      entry = this.older.get(text) || { offset, elements: parse() }
+      if (this.size > 1000000) {
+        this.older = this.recent
+        this.recent = new Map()
+        this.size = 0
+      }
+      this.recent.set(text, entry)
+      this.size += text.length
+    }
+    return entry.offset === offset ? entry.elements : moveElements(entry.elements, offset - entry.offset)
+  }
+}
+
 /**
  * The main TiddlyWiki parser class
  */
@@ -276,6 +306,7 @@ export class TiddlyWikiParser extends Parser {
   readonly blockParsers: readonly BlockParser[]
   readonly inlineParsers: readonly InlineParser[]
   private wrapFn?: ParseWrapper
+  private inlineCache = new InlineCache()
 
   constructor(
     nodeSet?: NodeSet,
@@ -369,7 +400,9 @@ export class TiddlyWikiParser extends Parser {
    * Parse inline content
    */
   parseInline(text: string, offset: number): readonly Element[] {
-    return parseInline(this, text, offset)
+    // Longer texts are blocks of their own, which are reused as a whole
+    if (text.length > 1000) return parseInline(this, text, offset)
+    return this.inlineCache.get(text, offset, () => parseInline(this, text, offset))
   }
 
   /**
