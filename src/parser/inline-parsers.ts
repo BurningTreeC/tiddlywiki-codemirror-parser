@@ -24,6 +24,7 @@ import {
   parseFilterExpressionDetailed,
   skipBracedBlock,
   forEachTag,
+  voidElements,
 } from "./utils"
 
 // ============================================================================
@@ -111,6 +112,7 @@ export const InlineCode: InlineParser = {
     }
 
     // No closing sequence found - parse as unclosed inline code to end of text
+    cx.missingEnd(cx.end)
     const children: Element[] = [
       cx.elt(Type.InlineCodeMark, pos, openEnd),
     ]
@@ -163,6 +165,7 @@ export const InlineKaTeX: InlineParser = {
     }
 
     // No closing found - don't consume (let other parsers try)
+    cx.missingEnd()
     return -1
   }
 }
@@ -241,7 +244,10 @@ export const Highlight: InlineParser = {
         break
       }
     }
-    if (closePos === -1) return -1
+    if (closePos === -1) {
+      cx.missingEnd()
+      return -1
+    }
 
     const end = pos + closePos + 2
     const content = text.slice(2, closePos)
@@ -390,6 +396,7 @@ export const ExternalLink: InlineParser = {
     const text = cx.slice(pos, cx.end)
     const match = extLinkRe.exec(text)
     if (!match) {
+      if (/^\[ext\[[^\]]*$/.test(text)) cx.missingEnd()
       // Handle incomplete external link - [ext[ without ]]
       const incompleteMatch = /^\[ext\[([^\]\n]*)$/.exec(text)
       if (incompleteMatch) {
@@ -452,6 +459,7 @@ export const ImageLink: InlineParser = {
     const text = cx.slice(pos, cx.end)
     const match = imgLinkRe.exec(text)
     if (!match) {
+      if (/^\[img(\s+[^\[]+)?\[[^\]]*$/.test(text)) cx.missingEnd()
       // Handle incomplete image link - [img[ without ]]
       const incompleteMatch = /^\[img(\s+[^\[\n]+)?\[([^\]\n]*)$/.exec(text)
       if (incompleteMatch) {
@@ -695,6 +703,7 @@ export const Transclusion: InlineParser = {
     const text = cx.slice(pos, cx.end)
     const match = transclusionRe.exec(text)
     if (!match) {
+      if (/^\{\{[^{}]*$/.test(text)) cx.missingEnd()
       // Handle incomplete transclusion - {{ without }}
       // Don't match if there are formatting delimiters after {{ (they should close their own constructs)
       const incompleteMatch = /^\{\{([^{}\n~'^/_`<\[]*?)(?=~~|''|\/\/|^^|,,|``|<<|__|$)/.exec(text)
@@ -763,6 +772,7 @@ export const FilteredTransclusion: InlineParser = {
       }
     }
     if (filterEnd === -1) {
+      cx.missingEnd()
       // Handle incomplete filtered transclusion - {{{ without }}}
       // Don't match if there are formatting delimiters after {{{ (they should close their own constructs)
       const incompleteMatch = /^\{\{\{([^\n~'^/_`<\[]*?)(?=~~|''|\/\/|^^|,,|``|<<|__|$)/.exec(text)
@@ -832,7 +842,10 @@ export const MVVDisplayInline: InlineParser = {
     if (cx.char(pos + 2) === 40 /* ( */) {
       // Filter mode: (((filter))) or (((filter||sep)))
       const filterMatch = /^\(\(\(([\s\S]+?)\)\)\)/.exec(text)
-      if (!filterMatch) return -1
+      if (!filterMatch) {
+        cx.missingEnd()
+        return -1
+      }
 
       const end = pos + filterMatch[0].length
       const inner = filterMatch[1]
@@ -865,7 +878,10 @@ export const MVVDisplayInline: InlineParser = {
     } else {
       // Variable mode: ((varname)) or ((varname||sep))
       const varMatch = /^\(\(([^()|]+?)(?:\|\|([^)]*))?\)\)/.exec(text)
-      if (!varMatch) return -1
+      if (!varMatch) {
+        if (/^\(\([^()]*$/.test(text)) cx.missingEnd()
+        return -1
+      }
 
       const end = pos + varMatch[0].length
       const varName = varMatch[1]
@@ -938,6 +954,7 @@ export const MacroCall: InlineParser = {
     // Handle incomplete macro (no closing >>) - only on same line
     const isIncomplete = closePos === -1
     if (isIncomplete) {
+      cx.missingEnd()
       // Only parse incomplete macros on the same line (for typing experience)
       if (lineEnd === -1) {
         // No newline found, use end of text
@@ -1875,11 +1892,13 @@ export const Widget: InlineParser = {
 
             return cx.addElement(cx.elt(Type.InlineWidget, pos, closeTagEnd, children))
           }
+          cx.missingEnd(tagEnd)
         }
 
         return cx.addElement(cx.elt(Type.InlineWidget, pos, tagEnd, children))
       }
-      // No > found on same line - create incomplete placeholder tag
+      // No > found - create incomplete placeholder tag
+      cx.missingEnd()
       // This handles multi-line placeholder tags like <$element-tag$\n  attr="value"\n>
       const placeholderStart = pos + 1  // After <
       const placeholderNodeEnd = pos + placeholderEnd  // End of $param$
@@ -1937,6 +1956,7 @@ export const Widget: InlineParser = {
 
     // Handle incomplete tag (no closing >)
     if (!tagResult) {
+      cx.missingEnd()
       // Find where the incomplete tag ends, properly handling quoted strings
       const incompleteEnd = findIncompleteTagEnd(text, afterName)
       const end = pos + incompleteEnd
@@ -2012,6 +2032,7 @@ export const Widget: InlineParser = {
 
     if (closeTagIndex === -1) {
       // No closing tag found - just return the opening tag
+      cx.missingEnd(openTagEnd)
       return cx.addElement(cx.elt(Type.InlineWidget, pos, openTagEnd, children))
     }
 
@@ -2157,6 +2178,7 @@ export const HTMLTag: InlineParser = {
 
     // Handle incomplete tag (no closing >)
     if (!tagResult) {
+      cx.missingEnd()
       // Find where the incomplete tag ends, properly handling quoted strings
       const incompleteEnd = findIncompleteTagEnd(text, afterName)
       const end = pos + incompleteEnd
@@ -2202,6 +2224,7 @@ export const HTMLTag: InlineParser = {
 
     if (closeTagIndex === -1) {
       // No closing tag found - just return the opening tag
+      if (!voidElements.has(name.toLowerCase())) cx.missingEnd(openTagEnd)
       return cx.addElement(cx.elt(Type.HTMLTag, pos, openTagEnd, openTagChildren))
     }
 
@@ -2308,6 +2331,7 @@ export const InlineComment: InlineParser = {
     }
 
     // No closing --> found, don't match (let other parsers handle it)
+    cx.missingEnd()
     return -1
   }
 }
@@ -2565,6 +2589,7 @@ export const ConditionalSyntax: InlineParser = {
         return cx.addElement(cx.elt(Type.Conditional, pos, pos + closeIdx + 2, children))
       } else {
         // Incomplete - highlight what we have so far
+        cx.missingEnd()
         return cx.addElement(cx.elt(Type.Conditional, pos, keywordEnd, children))
       }
     }

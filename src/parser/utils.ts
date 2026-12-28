@@ -1701,7 +1701,7 @@ export interface TagMatch {
 }
 
 // HTML void elements are always self-closing (don't need />)
-const voidElements = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr'])
+export const voidElements = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr'])
 
 const conditionalTagRe = /^<%\s*(if|endif)\b/
 const closingTagRe = /^<\/([a-zA-Z$][a-zA-Z0-9\-$.]*)>/

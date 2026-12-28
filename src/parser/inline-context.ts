@@ -14,6 +14,31 @@ import type { TiddlyWikiParser } from "./parser"
 // Flags for delimiter sides
 const Open = 1, Close = 2
 
+/** Something that isn't closed yet, and a pattern for its end. Conditionals don't have a delimiter type. */
+interface OpenPart {
+  from: number
+  type: DelimiterType | null
+  end: string
+}
+
+/**
+ * Find the end of a paragraph: an empty line, or the end of the text
+ */
+function paragraphEnd(text: string, from: number): number {
+  const emptyLine = /\r?\n\r?\n/g
+  emptyLine.lastIndex = from
+  const match = emptyLine.exec(text)
+  if (!match) return text.length
+
+  // Lines with only spaces don't end a paragraph, but they aren't a part of its end either
+  let end = match.index
+  for (;;) {
+    const lineStart = text.lastIndexOf("\n", end - 1) + 1
+    if (lineStart <= from || text.slice(lineStart, end).trim() !== "") return end
+    end = lineStart - (text[lineStart - 2] === "\r" ? 2 : 1)
+  }
+}
+
 /**
  * InlineContext manages inline-level parsing state
  */
@@ -21,9 +46,15 @@ export class InlineContext {
   /** Collected parts (elements and delimiters) */
   parts: (Element | InlineDelimiter | null)[] = []
 
+  /** False if more text could change the result, because the end of something is missing */
+  finished = true
+
+  // Position up to which a syntax with a missing end is finished, or -1 if no end is missing
+  private missingFrom = -1
+
   constructor(
     readonly parser: TiddlyWikiParser,
-    readonly text: string,
+    public text: string,
     readonly offset: number
   ) {}
 
@@ -70,6 +101,16 @@ export class InlineContext {
     let pos = from - this.offset
     while (pos < this.text.length && space(this.text.charCodeAt(pos))) pos++
     return pos + this.offset
+  }
+
+  /**
+   * Inline parsers call this if they don't find the end of a syntax that can go on after an empty line.
+   * In a paragraph they are called again with more text then.
+   *
+   * @param finished End of the part that doesn't depend on more text, eg: an opening tag without a closing tag
+   */
+  missingEnd(finished: number = 0) {
+    this.missingFrom = finished
   }
 
   /**
@@ -242,29 +283,97 @@ export class InlineContext {
   }
 
   /**
-   * Parse the text and return elements
+   * Find what is still open at the current position, eg: bold text
    */
-  parse(): readonly Element[] {
+  private findOpen(): OpenPart[] {
+    const open: OpenPart[] = []
+    for (const part of this.parts) {
+      if (part instanceof InlineDelimiter) {
+        // Same as in resolveDelimiters(): the closest one matches, and removes what's in between
+        let i = open.length - 1
+        while (i >= 0 && open[i].type !== part.type) i--
+        if (i >= 0 && part.side & Close) open.length = i
+        else if (part.side & Open) open.push({ from: part.from, type: part.type, end: this.slice(part.from, part.to).replace(/\W/g, "\\$&") })
+      } else if (part && part.type === Type.Conditional) {
+        const keyword = /^<%\s*(\w+)/.exec(this.slice(part.from, part.to))
+        if (keyword && keyword[1] === "if") open.push({ from: part.from, type: null, end: "<%\\s*endif\\b" })
+        else if (keyword && keyword[1] === "endif") {
+          let i = open.length - 1
+          while (i >= 0 && open[i].type) i--
+          if (i >= 0) open.splice(i, 1)
+        }
+      }
+    }
+    return open
+  }
+
+  /**
+   * Parse the text and return elements.
+   *
+   * For a paragraph, `whole` is the text up to the next block. The paragraph ends at the first empty line,
+   * unless something is closed after it, eg: bold text or a widget. In this case, `text` grows.
+   */
+  parse(whole: string = this.text): readonly Element[] {
+    const stops: { length: number, parts: number, open: OpenPart[] }[] = []
     let pos = this.offset
 
-    while (pos < this.end) {
-      const next = this.char(pos)
-      let matched = false
+    for (;;) {
+      while (pos < this.end) {
+        const next = this.char(pos)
+        let matched = false
 
-      // Try each inline parser that can start with this character
-      for (const parser of this.parser.inlineParsersFor(next)) {
-        const result = parser.parse(this, next, pos)
-        if (result >= 0) {
-          pos = result
-          matched = true
-          break
+        // Try each inline parser that can start with this character
+        for (const parser of this.parser.inlineParsersFor(next)) {
+          const count = this.parts.length
+          this.missingFrom = -1
+          let result = parser.parse(this, next, pos)
+
+          if (this.missingFrom >= 0) {
+            this.finished = false
+            if (whole.length > this.text.length) {
+              // Try again with all of the text, and take the result if it's more than before
+              const text = this.text, parts = this.parts.splice(count), end = this.end
+              this.text = whole
+              this.missingFrom = -1
+              const longer = parser.parse(this, next, pos)
+              if (longer >= 0 && (this.missingFrom < 0 || this.missingFrom > end)) {
+                result = longer
+                this.text = whole.slice(0, paragraphEnd(whole, longer - this.offset))
+              } else {
+                this.parts.length = count
+                this.parts.push(...parts)
+                this.text = text
+              }
+            }
+          }
+
+          if (result >= 0) {
+            pos = result
+            matched = true
+            break
+          }
+        }
+
+        if (!matched) {
+          // No parser matched, advance one character
+          pos++
         }
       }
 
-      if (!matched) {
-        // No parser matched, advance one character
-        pos++
+      // Bold text etc. that isn't closed yet can go on after the empty line
+      const open = this.findOpen()
+      if (!open.length) break
+      this.finished = false
+      stops.push({ length: this.text.length, parts: this.parts.length, open })
+      const rest = whole.slice(this.text.length)
+      if (!open.some(part => new RegExp(part.end).test(rest))) {
+        // What's open here is never closed. End the paragraph where only that was open.
+        const stop = stops.find(s => s.open.every(part => open.some(other => other.from === part.from)))!
+        this.text = whole.slice(0, stop.length)
+        this.parts.length = stop.parts
+        break
       }
+      this.text = whole.slice(0, paragraphEnd(whole, whole.length - rest.trimStart().length))
     }
 
     // Resolve delimiters and collect elements

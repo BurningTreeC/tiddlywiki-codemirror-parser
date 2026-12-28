@@ -11,11 +11,11 @@ import {
 import { styleTags, tags as t, Tag } from "@lezer/highlight"
 import { Type } from "./types"
 import {
-  Element, BlockParser, InlineParser, PragmaParser,
+  Element, TreeElement, BlockParser, InlineParser, PragmaParser,
   TiddlyWikiConfig, NodeSpec
 } from "./core"
 import { BlockContext } from "./block-context"
-import { InlineContext, parseInline } from "./inline-context"
+import { InlineContext } from "./inline-context"
 import { DefaultPragmaParsers } from "./pragma-parsers"
 import { DefaultBlockParsers } from "./block-parsers"
 import { DefaultInlineParsers } from "./inline-parsers"
@@ -266,9 +266,11 @@ function createNodeSet(): NodeSet {
   return new NodeSet(nodeTypes).extend(defaultStyleTags)
 }
 
-/** Copy elements to another position in the document */
-function moveElements(elements: readonly Element[], by: number): Element[] {
-  return elements.map(e => new Element(e.type, e.from + by, e.to + by, moveElements(e.children, by)))
+interface InlineResult {
+  offset: number
+  elements: readonly Element[]
+  /** See InlineContext.finished */
+  finished: boolean
 }
 
 /**
@@ -276,14 +278,14 @@ function moveElements(elements: readonly Element[], by: number): Element[] {
  * Two generations keep the lines of the last parse without growing forever.
  */
 class InlineCache {
-  private recent = new Map<string, { offset: number, elements: readonly Element[] }>()
+  private recent = new Map<string, InlineResult>()
   private older = this.recent
   private size = 0
 
-  get(text: string, offset: number, parse: () => readonly Element[]): readonly Element[] {
+  get(text: string, offset: number, parse: () => InlineResult): InlineResult {
     let entry = this.recent.get(text)
     if (!entry) {
-      entry = this.older.get(text) || { offset, elements: parse() }
+      entry = this.older.get(text) || parse()
       if (this.size > 1000000) {
         this.older = this.recent
         this.recent = new Map()
@@ -292,7 +294,8 @@ class InlineCache {
       this.recent.set(text, entry)
       this.size += text.length
     }
-    return entry.offset === offset ? entry.elements : moveElements(entry.elements, offset - entry.offset)
+    if (entry.offset === offset) return entry
+    return { offset, elements: entry.elements.map(element => element.move(offset - entry.offset)), finished: entry.finished }
   }
 }
 
@@ -414,24 +417,61 @@ export class TiddlyWikiParser extends Parser {
   /**
    * Parse a part of a document, eg: the content of a widget, as a document of its own.
    *
-   * The nodes are copied into the outer document, and code blocks get their nested languages there.
-   * That's why this doesn't use the parse wrapper.
+   * Code blocks get their nested languages in the outer document, that's why this doesn't use the parse wrapper.
+   *
+   * @param text The text to parse
+   * @param offset Position offset to add to all element positions
+   * @param fragments Parts of the old tree of the outer document, to reuse unchanged blocks
+   * @param documentOffset Position of the text in the outer document
    */
-  parseNested(text: string): Tree {
-    if (!this.wrapFn) return this.parse(text)
-    if (!this.nestedParser) {
-      this.nestedParser = new TiddlyWikiParser(this.nodeSet, this.pragmaParsers, this.blockParsers, this.inlineParsers)
+  parseNested(text: string, offset: number, fragments: readonly TreeFragment[] = [], documentOffset: number = 0): Element[] {
+    if (this.wrapFn) {
+      if (!this.nestedParser) {
+        this.nestedParser = new TiddlyWikiParser(this.nodeSet, this.pragmaParsers, this.blockParsers, this.inlineParsers)
+      }
+      return this.nestedParser.parseNested(text, offset, fragments, documentOffset)
     }
-    return this.nestedParser.parse(text)
+    const cx = this.startParse(text, fragments) as BlockContext
+    cx.documentOffset = documentOffset
+    let tree: Tree | null = null
+    while (!tree) tree = cx.advance()
+    const { children, positions } = tree
+    return children.map((child, i) => new TreeElement(child as Tree, offset + positions[i]))
   }
 
   /**
    * Parse inline content
    */
   parseInline(text: string, offset: number): readonly Element[] {
+    return this.inlineResult(text, offset).elements
+  }
+
+  /**
+   * Parse a paragraph
+   *
+   * @param text The text up to the first empty line
+   * @param whole Returns the text up to the next block. It's only called if something isn't closed in `text`,
+   * because an edit in this text can change the paragraph then.
+   */
+  parseParagraph(text: string, offset: number, whole: () => string): { elements: readonly Element[], to: number } {
+    const { elements, finished } = this.inlineResult(text, offset)
+    if (!finished) {
+      const wholeText = whole()
+      if (wholeText.length > text.length) {
+        const cx = new InlineContext(this, text, offset)
+        return { elements: cx.parse(wholeText), to: cx.end }
+      }
+    }
+    return { elements, to: offset + text.length }
+  }
+
+  private inlineResult(text: string, offset: number): InlineResult {
+    const parse = () => {
+      const cx = new InlineContext(this, text, offset)
+      return { offset, elements: cx.parse(), finished: cx.finished }
+    }
     // Longer texts are blocks of their own, which are reused as a whole
-    if (text.length > 1000) return parseInline(this, text, offset)
-    return this.inlineCache.get(text, offset, () => parseInline(this, text, offset))
+    return text.length > 1000 ? parse() : this.inlineCache.get(text, offset, parse)
   }
 
   /**
@@ -447,70 +487,7 @@ export class TiddlyWikiParser extends Parser {
   parseContent(text: string, offset: number): Element[] {
     if (!text.trim()) return []
 
-    // Parse the text as a full document
-    const tree = this.parseNested(text)
-
-    // Extract elements from the tree
-    return this.extractElementsFromTree(tree, offset)
-  }
-
-  /**
-   * Extract Elements from a parsed Tree, adjusting positions by offset
-   */
-  private extractElementsFromTree(tree: Tree, offset: number): Element[] {
-    const elements: Element[] = []
-    const cursor = tree.cursor()
-
-    // Skip the Document node, get its children
-    if (cursor.firstChild()) {
-      do {
-        const element = this.nodeToElement(cursor, offset)
-        if (element) {
-          elements.push(element)
-        }
-      } while (cursor.nextSibling())
-    }
-
-    return elements
-  }
-
-  /**
-   * Convert a tree node (at cursor position) to an Element
-   */
-  private nodeToElement(cursor: any, offset: number): Element | null {
-    const typeName = cursor.type.name
-    const from = cursor.from + offset
-    const to = cursor.to + offset
-
-    // Check if this node type exists in TiddlyWiki's Type enum
-    const typeId = (Type as any)[typeName]
-
-    if (typeId === undefined || typeof typeId !== "number") {
-      // Foreign node (e.g., from LaTeX mixed-language parsing)
-      // Map known wrapper types to TiddlyWiki types
-      if (typeName === "LaTeX") {
-        return new Element(Type.LaTeXContent, from, to, [])
-      }
-      if (typeName === "JavaScript" || typeName === "CSS" || typeName === "Script") {
-        return new Element(Type.CodeText, from, to, [])
-      }
-      // Unknown foreign node - skip it
-      return null
-    }
-
-    // Known TiddlyWiki node - recursively convert children
-    const children: Element[] = []
-    if (cursor.firstChild()) {
-      do {
-        const child = this.nodeToElement(cursor, offset)
-        if (child) {
-          children.push(child)
-        }
-      } while (cursor.nextSibling())
-      cursor.parent()
-    }
-
-    return new Element(typeId, from, to, children)
+    return this.parseNested(text, offset)
   }
 }
 

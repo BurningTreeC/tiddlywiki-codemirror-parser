@@ -4,10 +4,10 @@
  * Handles block-level parsing following the Lezer Markdown architecture.
  */
 
-import { Tree, TreeBuffer, NodeSet, NodeProp, NodeType, Input, TreeFragment, PartialParse } from "@lezer/common"
+import { Tree, NodeSet, NodeProp, NodeType, Input, TreeFragment, PartialParse } from "@lezer/common"
 import { Type, CompositeBlockTypes } from "./types"
 import {
-  Line, Element, elt, CompositeBlock, LeafBlock,
+  Line, Element, TreeElement, elt, CompositeBlock, LeafBlock,
   BlockParser, LeafBlockParser, PragmaParser, BlockResult,
   space, lineEnd, Ch
 } from "./core"
@@ -16,7 +16,8 @@ import type { TiddlyWikiParser } from "./parser"
 // Buffer for building parse tree
 class Buffer {
   content: number[] = []
-  nodes: (Tree | TreeBuffer)[] = []
+  /** Trees in the content, see TreeElement */
+  trees: Tree[] = []
 
   write(type: number, from: number, to: number, children: number = 0) {
     this.content.push(type, from, to, 4 + children * 4)
@@ -27,6 +28,12 @@ class Buffer {
   }
 
   writeElement(elt: Element, offset: number = 0) {
+    if (elt instanceof TreeElement) {
+      // A size of -1 tells Tree.build() that this is the index of a tree
+      this.content.push(this.trees.length, elt.from + offset, elt.to + offset, -1)
+      this.trees.push(elt.tree)
+      return
+    }
     const startOff = this.content.length
     this.writeElements(elt.children, offset)
     this.content.push(elt.type, elt.from + offset, elt.to + offset, (this.content.length + 4 - startOff))
@@ -35,6 +42,7 @@ class Buffer {
   finish(type: number, length: number): Tree {
     return Tree.build({
       buffer: this.content,
+      reused: this.trees,
       nodeSet: (this as any).nodeSet as NodeSet, // Will be set by context
       topID: type,
       length
@@ -42,33 +50,35 @@ class Buffer {
   }
 }
 
-/** What a later parse has to know before it can reuse a top-level block */
+/** What a later parse has to know before it can reuse a block */
 interface BlockInfo {
   parser: TiddlyWikiParser
   /** Pragmas and other blocks can start with the same text, eg: "\\define" after a paragraph */
   pragma: boolean
-  /** Distance from the block start to the line after the block */
+  /** Distance from the block start to the line where parsing goes on */
   next: number
   /** Distance from the block start to the last character that can change the block */
   reach: number
+  /** The parser saw that nothing follows, so the block can only be reused at the end of a document */
+  atEnd: boolean
   /** The text after the block is parsed like the start of a document, see continueAt() */
   documentStart: boolean
+  /** The block before is a paragraph, see parseBlock() */
+  afterParagraph: boolean
+  /** The block itself is a paragraph */
+  paragraph: boolean
 }
 
 const blockInfo = new NodeProp<BlockInfo>({ perNode: true })
 
-/** Find the reusable block that starts at pos, among the children of a document tree */
-function findBlock(tree: Tree, pos: number): Tree | null {
+/** Find the reusable block that starts at pos. It can be nested, eg: a paragraph in a widget. */
+function findBlock(tree: Tree, pos: number, parser: TiddlyWikiParser): Tree | null {
   for (let i = 0; i < tree.children.length; i++) {
     const child = tree.children[i], start = tree.positions[i]
     if (start > pos) return null
-    if (!(child instanceof Tree) || child.type !== NodeType.none) continue
-    if (child.prop(blockInfo)) {
-      if (start === pos) return child
-    } else if (pos < start + child.length) {
-      // balance() groups the blocks of a long document
-      return findBlock(child, pos - start)
-    }
+    if (!(child instanceof Tree)) continue
+    if (start === pos && child.prop(blockInfo)?.parser === parser) return child
+    if (pos < start + child.length) return findBlock(child, pos - start, parser)
   }
   return null
 }
@@ -116,8 +126,17 @@ export class BlockContext implements PartialParse {
   private to: number
   readonly input: TrackedInput
 
+  // Position of a nested document in the outer document, which the fragments belong to
+  documentOffset = 0
+
   // Pragmas are allowed at the current position
   private documentStart = true
+
+  // The last block was a paragraph
+  private afterParagraph = false
+
+  // Text without other blocks, see proseEnd()
+  private prose = { from: 0, to: 0, reach: 0 }
 
   // Start of the elements in the buffer
   private bufferStart = 0
@@ -287,6 +306,7 @@ export class BlockContext implements PartialParse {
   continueAt(pos: number) {
     this.skipToPosition(pos)
     this.documentStart = true
+    this.afterParagraph = false
   }
 
   /**
@@ -456,24 +476,25 @@ export class BlockContext implements PartialParse {
    * Take over the block at the current line from the old tree, if no edit can have changed it
    */
   private reuseBlock(pragma: boolean): boolean {
-    const pos = this.lineStart
+    const pos = this.documentOffset + this.lineStart, to = this.documentOffset + this.to
     while (this.fragmentIndex < this.fragments.length && this.fragments[this.fragmentIndex].to <= pos) this.fragmentIndex++
     const fragment = this.fragments[this.fragmentIndex]
     if (!fragment || fragment.from > pos) return false
 
-    const block = findBlock(fragment.tree, pos + fragment.offset)
+    const block = findBlock(fragment.tree, pos + fragment.offset, this.parser)
     const info = block?.prop(blockInfo)
-    if (!block || !info || info.parser !== this.parser || info.pragma !== pragma) return false
+    if (!block || !info || info.pragma !== pragma || info.afterParagraph !== this.afterParagraph) return false
 
+    // The block has to see the end of the document if, and only if, it's at the end now
     const reach = pos + info.reach
-    const sameEnd = fragment.to === this.to && reach === this.to + 1
-    if (reach > fragment.to && !sameEnd) return false
+    if (reach > fragment.to || (info.atEnd ? reach !== to : reach >= to)) return false
 
     this.finishElements()
     this.blocks.push(block)
-    this.blockPositions.push(pos - this.ranges[0].from)
-    this.skipToPosition(pos + info.next)
+    this.blockPositions.push(this.lineStart - this.ranges[0].from)
+    this.skipToPosition(this.lineStart + info.next)
     this.documentStart = info.documentStart
+    this.afterParagraph = info.paragraph
     return true
   }
 
@@ -482,16 +503,21 @@ export class BlockContext implements PartialParse {
    */
   private recordBlock(pragma: boolean, parse: () => void) {
     this.finishElements()
-    const start = this.lineStart
+    const start = this.lineStart, afterParagraph = this.afterParagraph
     this.input.reach = 0
     this.input.look(this.lineEnd)
     parse()
+    // The current line has been read already, so a later parse can skip it as well if it's blank
+    const next = this.atEnd || this._line.text.trim() !== "" ? this.lineStart : this.lineEnd
     this.finishElements(start, {
       parser: this.parser,
       pragma,
-      next: this.lineStart - start,
-      reach: this.input.reach - start,
-      documentStart: this.documentStart
+      next: next - start,
+      reach: Math.min(this.input.reach, this.to) - start,
+      atEnd: this.input.reach > this.to,
+      documentStart: this.documentStart,
+      afterParagraph,
+      paragraph: this.afterParagraph
     })
   }
 
@@ -503,6 +529,7 @@ export class BlockContext implements PartialParse {
     const position = start - this.ranges[0].from
     const { children, positions, length } = Tree.build({
       buffer: this.buf.content,
+      reused: this.buf.trees,
       nodeSet: this.parser.nodeSet,
       topID: Type.Document,
       start: position
@@ -510,6 +537,7 @@ export class BlockContext implements PartialParse {
     this.blocks.push(new Tree(NodeType.none, children, positions, Math.max(length, info ? info.next : 0), info && [[blockInfo, info]]))
     this.blockPositions.push(position)
     this.buf.content = []
+    this.buf.trees = []
   }
 
   /**
@@ -742,6 +770,13 @@ export class BlockContext implements PartialParse {
       return
     }
 
+    // Not everything that starts a block at the start of a document does so after a paragraph
+    if (this.afterParagraph && !this.isBlockStarter(this._line.textAfterIndent, this._line.skipNext, this._line.skipPos > 0)) {
+      this.parseParagraph()
+      return
+    }
+    this.afterParagraph = false
+
     // Try each block parser
     for (const parser of this.parsers) {
       const result = parser.parse(this, this._line)
@@ -768,62 +803,65 @@ export class BlockContext implements PartialParse {
    *
    * Example: "text\n!heading" → single paragraph
    *          "text\n\n!heading" → paragraph + heading
+   *
+   * A paragraph ends at the first empty line, unless something is closed after it, eg: bold text or a widget.
    */
   private parseParagraph() {
     const start = this.lineStart
-    const content: string[] = [this._line.text]
-    // Document end position of each accumulated line (excludes the trailing
-    // newline) so we can read the exact source range below
-    const lineEnds: number[] = [this.lineStart + this._line.text.length]
-
-    // Track blank lines - block elements only start new blocks after blank lines
-    let hadBlankLine = false
-
-    // Consume lines until we hit a blank line followed by a block element
-    while (this.nextLine()) {
-      const text = this._line.text
-
-      // Track blank lines - they create a potential block boundary
-      if (text.trim() === "") {
-        content.push(text)
-        lineEnds.push(this.lineStart + text.length)
-        hadBlankLine = true
-        continue
-      }
-
-      // Only check for block starters if we had a blank line before
-      // Without a blank line, everything continues as paragraph content
-      if (hadBlankLine) {
-        // Use skipNext/textAfterIndent to allow leading whitespace before block elements
-        const firstChar = this._line.skipNext
-        const trimmedText = this._line.textAfterIndent
-        const hasLeadingWhitespace = this._line.skipPos > 0
-        if (this.isBlockStarter(trimmedText, firstChar, hasLeadingWhitespace)) {
-          // Remove trailing blank lines from paragraph content
-          // since they separate this paragraph from the next block
-          while (content.length > 0 && content[content.length - 1].trim() === "") {
-            content.pop()
-            lineEnds.pop()
-          }
-          break
-        }
-      }
-
-      // Not a block starter (or no blank line before) - add to paragraph
-      content.push(text)
-      lineEnds.push(this.lineStart + text.length)
-      hadBlankLine = false
-    }
+    const textEnd = this.skipText(start, false, true)
 
     // Read the source directly so real line terminators (\n or \r\n) are
-    // preserved; content.join("\n") would drift inline offsets on CRLF docs
-    const paragraphEnd = lineEnds[lineEnds.length - 1]
-    const fullContent = this.input.read(start, paragraphEnd)
-    const inlineElements = this.parser.parseInline(fullContent, start)
+    // preserved; joining the lines with "\n" would drift inline offsets on CRLF docs
+    const { elements, to } = this.parser.parseParagraph(
+      this.input.read(start, textEnd),
+      start,
+      () => this.input.read(start, this.proseEnd(start, textEnd))
+    )
+    while (this.lineStart < to && this.nextLine()) {}
 
-    // Create paragraph element
-    const paragraphElt = this.elt(Type.Paragraph, start, paragraphEnd, inlineElements as Element[])
-    this.addElement(paragraphElt)
+    this.addElement(this.elt(Type.Paragraph, start, to, elements))
+    this.afterParagraph = true
+  }
+
+  /**
+   * Skip lines up to the start of another block, or up to an empty line.
+   * Block elements only start new blocks after blank lines.
+   *
+   * @param end End of the text before the current line
+   * @param hadBlankLine Whether there is a blank line before the current line
+   * @returns the end of the text, without the blank lines after it
+   */
+  private skipText(end: number, hadBlankLine: boolean, stopAtEmptyLine: boolean): number {
+    while (!this.atEnd) {
+      const line = this._line
+      if (line.text.trim() === "") {
+        // Same as in TiddlyWiki, a line with only spaces doesn't end the paragraph
+        if (stopAtEmptyLine && line.text === "") break
+        hadBlankLine = true
+      } else {
+        // Use skipNext/textAfterIndent to allow leading whitespace before block elements
+        if (hadBlankLine && this.isBlockStarter(line.textAfterIndent, line.skipNext, line.skipPos > 0)) break
+        end = this.lineStart + line.text.length
+        hadBlankLine = false
+      }
+      this.nextLine()
+    }
+    return end
+  }
+
+  /**
+   * Find the end of the text that a paragraph can contain, if something isn't closed before the first empty line.
+   * The current line has to be the one after the paragraph.
+   */
+  private proseEnd(start: number, textEnd: number): number {
+    if (start < this.prose.from || start >= this.prose.to) {
+      const savedPos = this.savePosition()
+      const to = this.skipText(textEnd, true, false)
+      this.prose = { from: start, to, reach: this.atEnd ? this.to : this.lineEnd }
+      this.restorePosition(savedPos)
+    }
+    this.input.look(this.prose.reach)
+    return this.prose.to
   }
 
   /**
@@ -994,74 +1032,6 @@ export class BlockContext implements PartialParse {
     if (from >= to) return []
 
     // Parse the content range as a fresh document
-    const content = this.input.read(from, to)
-    const tree = this.parser.parseNested(content)
-
-    // Extract elements from the tree, adjusting positions
-    return this.extractElements(tree, from)
-  }
-
-  /**
-   * Extract Elements from a parsed Tree, adjusting positions by offset
-   */
-  private extractElements(tree: Tree, offset: number): Element[] {
-    const elements: Element[] = []
-    const cursor = tree.cursor()
-
-    // Skip the Document node, get its children
-    if (cursor.firstChild()) {
-      do {
-        const element = this.nodeToElement(cursor, offset)
-        if (element) {
-          elements.push(element)
-        }
-      } while (cursor.nextSibling())
-    }
-
-    return elements
-  }
-
-  /**
-   * Convert a tree node (at cursor position) to an Element
-   *
-   * Handles foreign parser nodes (from mixed-language parsing like LaTeX)
-   * by mapping them to appropriate TiddlyWiki types and not recursing
-   * into their children (which use a different nodeSet).
-   */
-  private nodeToElement(cursor: any, offset: number): Element | null {
-    const typeName = cursor.type.name
-    const from = cursor.from + offset
-    const to = cursor.to + offset
-
-    // Check if this node type exists in TiddlyWiki's Type enum
-    // If not, it's from a foreign parser (e.g., LaTeX mixed-language)
-    const typeId = (Type as any)[typeName]
-
-    if (typeId === undefined || typeof typeId !== "number") {
-      // Foreign node - map known wrapper types to TiddlyWiki types
-      // Don't recurse into children (they use a different nodeSet)
-      if (typeName === "LaTeX") {
-        return new Element(Type.LaTeXContent, from, to, [])
-      }
-      if (typeName === "JavaScript" || typeName === "CSS" || typeName === "Script") {
-        return new Element(Type.CodeText, from, to, [])
-      }
-      // Unknown foreign node - skip it entirely
-      return null
-    }
-
-    // Known TiddlyWiki node - recursively convert children
-    const children: Element[] = []
-    if (cursor.firstChild()) {
-      do {
-        const child = this.nodeToElement(cursor, offset)
-        if (child) {
-          children.push(child)
-        }
-      } while (cursor.nextSibling())
-      cursor.parent()
-    }
-
-    return new Element(typeId, from, to, children)
+    return this.parser.parseNested(this.input.read(from, to), from, this.fragments, this.documentOffset + from)
   }
 }

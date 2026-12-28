@@ -76,6 +76,25 @@ export class Element {
     readonly to: number,
     readonly children: readonly Element[] = []
   ) {}
+
+  /** Copy the element to another position in the document */
+  move(by: number): Element {
+    return new Element(this.type, this.from + by, this.to + by, this.children.map(child => child.move(by)))
+  }
+}
+
+/**
+ * An element that is already a syntax tree, because it comes from a part of the document
+ * that was parsed on its own, eg: the content of a widget
+ */
+export class TreeElement extends Element {
+  constructor(readonly tree: Tree, from: number) {
+    super(tree.type.id, from, from + tree.length)
+  }
+
+  move(by: number): Element {
+    return new TreeElement(this.tree, this.from + by)
+  }
 }
 
 /**
