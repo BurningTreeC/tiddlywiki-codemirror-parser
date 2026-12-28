@@ -1,11 +1,13 @@
 diff --git a/dist/index.js b/dist/index.js
-index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..1b26d65603fc310b760118d84f8ef40a1eb6bd8d 100644
+index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..fcabea6b526d7906550b0dbaad9cf229445692e4 100644
 --- a/dist/index.js
 +++ b/dist/index.js
-@@ -87,6 +87,92 @@
+@@ -87,6 +87,94 @@
      },
  });
  const SCALE = Scale.PixelMultiplier * Scale.SizeRatio;
++// Firefox can't draw on a canvas taller than about 65000px, eg: 2000 lines in an auto-height editor
++const MaxCanvasHeight = 32767;
 +
 +/**
 + * Geometry mapping between the editor's real layout and the minimap canvas.
@@ -19,8 +21,8 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..1b26d65603fc310b760118d84f8ef40a
 + *
 + * Coordinate spaces:
 + *   - editor px:    the scroll space of view.scrollDOM (same space as block.top)
-+ *   - canvas units: what the minimap draws into; canvas.height === domHeight *
-+ *                   PixelMultiplier. One editor px === `scale` canvas units.
++ *   - canvas units: what the minimap draws into; canvas.height ===
++ *                   canvasHeight. One editor px === `scale` canvas units.
 + *   - screen px:    canvas units / PixelMultiplier (overlay/dom positions).
 + */
 +function getMinimapMetrics(view) {
@@ -31,8 +33,8 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..1b26d65603fc310b760118d84f8ef40a
 +    const { scrollTop, clientHeight, scrollHeight } = view.scrollDOM;
 +    const contentHeight = view.contentHeight || scrollHeight;
 +    const domHeight = view.dom.getBoundingClientRect().height;
-+    const canvasHeight = domHeight * PixelMultiplier;
 +    const totalCanvas = contentHeight * scale;
++    const canvasHeight = Math.min(domHeight * PixelMultiplier, Math.ceil(totalCanvas), MaxCanvasHeight);
 +    const maxScroll = Math.max(1, scrollHeight - clientHeight);
 +    let percent = scrollTop / maxScroll;
 +    if (!isFinite(percent) || percent < 0) {
@@ -95,7 +97,7 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..1b26d65603fc310b760118d84f8ef40a
  const OverlayView = /*@__PURE__*/ViewPlugin.fromClass(class {
      constructor(view) {
          this.view = view;
-@@ -99,10 +185,17 @@
+@@ -99,10 +187,17 @@
          this.container = crelt("div", { class: "cm-minimap-overlay-container" });
          this.dom = crelt("div", { class: "cm-minimap-overlay" });
          this.container.appendChild(this.dom);
@@ -117,7 +119,7 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..1b26d65603fc310b760118d84f8ef40a
          // Attach the overlay elements to the minimap
          const inner = view.dom.querySelector(".cm-minimap-inner");
          if (inner) {
-@@ -112,12 +205,20 @@
+@@ -112,12 +207,20 @@
          this.computeShowOverlay();
          this.computeHeight();
          this.computeTop();
@@ -141,7 +143,7 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..1b26d65603fc310b760118d84f8ef40a
              this.container.remove();
          }
      }
-@@ -133,33 +234,54 @@
+@@ -133,33 +236,54 @@
          }
          if (now) {
              this.computeShowOverlay();
@@ -213,7 +215,7 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..1b26d65603fc310b760118d84f8ef40a
      }
      computeShowOverlay() {
          if (!this.container) {
-@@ -180,12 +302,13 @@
+@@ -180,12 +304,13 @@
              this.container.classList.remove("cm-minimap-overlay-off");
          }
      }
@@ -230,7 +232,7 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..1b26d65603fc310b760118d84f8ef40a
              return;
          }
          // If target is the overlay start dragging
-@@ -196,26 +319,40 @@
+@@ -196,26 +321,40 @@
              this.container.classList.add("cm-minimap-overlay-active");
              return;
          }
@@ -284,7 +286,7 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..1b26d65603fc310b760118d84f8ef40a
          if (!this._isDragging || !this.dom) {
              return;
          }
-@@ -251,25 +388,28 @@
+@@ -251,25 +390,28 @@
              (atBottom && event.clientY > canvasAbsBot)) {
              return;
          }
@@ -331,7 +333,19 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..1b26d65603fc310b760118d84f8ef40a
      }
      destroy() {
          this.remove();
-@@ -1075,12 +1215,43 @@
+@@ -1066,8 +1208,9 @@
+         this.canvas.width = this.getWidth() * Scale.PixelMultiplier;
+         const domHeight = this.view.dom.getBoundingClientRect().height;
+         this.inner.style.minHeight = domHeight + "px";
+-        this.canvas.height = domHeight * Scale.PixelMultiplier;
+-        this.canvas.style.height = domHeight + "px";
++        const { canvasHeight } = getMinimapMetrics(this.view);
++        this.canvas.height = canvasHeight;
++        this.canvas.style.height = canvasHeight / Scale.PixelMultiplier + "px";
+         const context = this.canvas.getContext("2d");
+         if (!context) {
+             return;
+@@ -1075,12 +1218,43 @@
          context.clearRect(0, 0, this.canvas.width, this.canvas.height);
          /* We need to get the correct font dimensions before this to measure characters */
          const { charWidth, lineHeight } = this.text.measure(context);
@@ -379,7 +393,7 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..1b26d65603fc310b760118d84f8ef40a
              const drawContext = {
                  offsetX: 0,
                  offsetY,
-@@ -1101,31 +1272,9 @@
+@@ -1101,31 +1275,9 @@
              this.text.drawLine(drawContext, i + 1);
              this.selection.drawLine(drawContext, i + 1);
              this.diagnostic.drawLine(drawContext, i + 1);
