@@ -237,16 +237,18 @@ export class BlockContext implements PartialParse {
   private findLineEnd(pos: number = this.lineEnd): number {
     let end = pos
     while (end < this.to) {
-      const ch = this.input.read(end, end + 1).charCodeAt(0)
-      if (ch === Ch.Newline) {
-        return end + 1  // Return position after newline
-      }
-      if (ch === Ch.CarriageReturn) {
+      // Reading one character at a time is slow on an editor document
+      const chunk = this.input.chunk(end)
+      if (!chunk) return this.to
+      for (let i = 0; i < chunk.length && end < this.to; i++) {
+        const ch = chunk.charCodeAt(i)
         end++
-        if (end < this.to && this.input.read(end, end + 1).charCodeAt(0) === Ch.Newline) end++
-        return end
+        if (ch === Ch.Newline) return end  // Return position after newline
+        if (ch === Ch.CarriageReturn) {
+          if (end < this.to && this.input.read(end, end + 1).charCodeAt(0) === Ch.Newline) end++
+          return end
+        }
       }
-      end++
     }
     return end
   }
