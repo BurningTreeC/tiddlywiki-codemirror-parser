@@ -1,5 +1,5 @@
 diff --git a/dist/index.js b/dist/index.js
-index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..1608c071ecfc27e6c089ba8398e018dfac021130 100644
+index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..76e200fea2f96fb33c3341f095be5d71a03ca576 100644
 --- a/dist/index.js
 +++ b/dist/index.js
 @@ -2,7 +2,7 @@
@@ -11,12 +11,14 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..1608c071ecfc27e6c089ba8398e018df
  import { highlightTree } from '@lezer/highlight';
  import { TreeFragment } from '@lezer/common';
  
-@@ -87,6 +87,94 @@
+@@ -87,6 +87,96 @@
      },
  });
  const SCALE = Scale.PixelMultiplier * Scale.SizeRatio;
 +// Firefox can't draw on a canvas taller than about 65000px, eg: 2000 lines in an auto-height editor
 +const MaxCanvasHeight = 32767;
++// Same as the margin of the editor's viewport: the editor updates the minimap when it moves further
++const DrawMargin = 1000;
 +
 +/**
 + * Geometry mapping between the editor's real layout and the minimap canvas.
@@ -106,7 +108,7 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..1608c071ecfc27e6c089ba8398e018df
  const OverlayView = /*@__PURE__*/ViewPlugin.fromClass(class {
      constructor(view) {
          this.view = view;
-@@ -99,10 +187,17 @@
+@@ -99,10 +189,17 @@
          this.container = crelt("div", { class: "cm-minimap-overlay-container" });
          this.dom = crelt("div", { class: "cm-minimap-overlay" });
          this.container.appendChild(this.dom);
@@ -128,7 +130,7 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..1608c071ecfc27e6c089ba8398e018df
          // Attach the overlay elements to the minimap
          const inner = view.dom.querySelector(".cm-minimap-inner");
          if (inner) {
-@@ -112,12 +207,20 @@
+@@ -112,12 +209,20 @@
          this.computeShowOverlay();
          this.computeHeight();
          this.computeTop();
@@ -152,7 +154,7 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..1608c071ecfc27e6c089ba8398e018df
              this.container.remove();
          }
      }
-@@ -133,33 +236,54 @@
+@@ -133,33 +238,54 @@
          }
          if (now) {
              this.computeShowOverlay();
@@ -224,7 +226,7 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..1608c071ecfc27e6c089ba8398e018df
      }
      computeShowOverlay() {
          if (!this.container) {
-@@ -180,12 +304,13 @@
+@@ -180,12 +306,13 @@
              this.container.classList.remove("cm-minimap-overlay-off");
          }
      }
@@ -241,7 +243,7 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..1608c071ecfc27e6c089ba8398e018df
              return;
          }
          // If target is the overlay start dragging
-@@ -196,26 +321,40 @@
+@@ -196,26 +323,40 @@
              this.container.classList.add("cm-minimap-overlay-active");
              return;
          }
@@ -295,7 +297,7 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..1608c071ecfc27e6c089ba8398e018df
          if (!this._isDragging || !this.dom) {
              return;
          }
-@@ -251,25 +390,28 @@
+@@ -251,25 +392,28 @@
              (atBottom && event.clientY > canvasAbsBot)) {
              return;
          }
@@ -342,7 +344,7 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..1608c071ecfc27e6c089ba8398e018df
      }
      destroy() {
          this.remove();
-@@ -692,18 +834,23 @@
+@@ -692,18 +836,23 @@
          if (this.themeChanged()) {
              this._fontInfoMap.clear();
          }
@@ -377,7 +379,7 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..1608c071ecfc27e6c089ba8398e018df
          this._previousTree = tree;
          /* Highlight the document, and store the text and tags for each line */
          const highlighter = {
-@@ -1043,9 +1190,26 @@
+@@ -1043,9 +1192,26 @@
              this.text.update(update);
              this.selection.update(update);
              this.diagnostic.update(update);
@@ -405,7 +407,7 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..1608c071ecfc27e6c089ba8398e018df
      getWidth() {
          const editorWidth = this.view.dom.clientWidth;
          if (editorWidth <= Scale.MaxWidth * WIDTH_RATIO) {
-@@ -1066,8 +1230,9 @@
+@@ -1066,8 +1232,9 @@
          this.canvas.width = this.getWidth() * Scale.PixelMultiplier;
          const domHeight = this.view.dom.getBoundingClientRect().height;
          this.inner.style.minHeight = domHeight + "px";
@@ -417,7 +419,7 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..1608c071ecfc27e6c089ba8398e018df
          const context = this.canvas.getContext("2d");
          if (!context) {
              return;
-@@ -1075,12 +1240,43 @@
+@@ -1075,12 +1242,48 @@
          context.clearRect(0, 0, this.canvas.width, this.canvas.height);
          /* We need to get the correct font dimensions before this to measure characters */
          const { charWidth, lineHeight } = this.text.measure(context);
@@ -428,11 +430,16 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..1608c071ecfc27e6c089ba8398e018df
 -        for (let i = startIndex; i < endIndex; i++) {
 -            const lines = this.view.state.field(LinesState);
 -            if (i >= lines.length)
++        // Drawing text is slow, so leave out the rows that are far outside the browser window
++        const canvasScreenTop = this.canvas.getBoundingClientRect().top;
++        const { innerHeight } = this.view.dom.ownerDocument.defaultView || window;
++        const drawFrom = Math.max(0, (-DrawMargin - canvasScreenTop) * m.PixelMultiplier);
++        const drawTo = Math.min(m.canvasHeight, (innerHeight + DrawMargin - canvasScreenTop) * m.PixelMultiplier);
 +        // Find the first LinesState row visible in the (possibly windowed)
 +        // minimap. canvasTop is the editor-space Y drawn at the top of the canvas.
 +        let startIndex = 0;
 +        try {
-+            const topEditorY = Math.max(0, m.canvasTop / m.scale);
++            const topEditorY = Math.max(0, (m.canvasTop + drawFrom) / m.scale);
 +            const startPos = this.view.lineBlockAtHeight(topEditorY).from;
 +            startIndex = findRowIndex(lines, startPos);
 +        }
@@ -456,16 +463,16 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..1608c071ecfc27e6c089ba8398e018df
 +            // below it are spaced apart accordingly. This is what makes the
 +            // minimap track the wrapped text instead of assuming uniform lines.
 +            const offsetY = block.top * m.scale - m.canvasTop;
-+            if (offsetY > m.canvasHeight) {
++            if (offsetY > drawTo) {
                  break;
 +            }
-+            if (offsetY + block.height * m.scale < 0) {
++            if (offsetY + block.height * m.scale < drawFrom) {
 +                continue;
 +            }
              const drawContext = {
                  offsetX: 0,
                  offsetY,
-@@ -1101,31 +1297,9 @@
+@@ -1101,31 +1304,9 @@
              this.text.drawLine(drawContext, i + 1);
              this.selection.drawLine(drawContext, i + 1);
              this.diagnostic.drawLine(drawContext, i + 1);
