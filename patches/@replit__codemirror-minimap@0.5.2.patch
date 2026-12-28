@@ -1,5 +1,5 @@
 diff --git a/dist/index.js b/dist/index.js
-index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..17483ba418ced47e84f5ee03badaa8e1e407a8ba 100644
+index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..1608c071ecfc27e6c089ba8398e018dfac021130 100644
 --- a/dist/index.js
 +++ b/dist/index.js
 @@ -2,7 +2,7 @@
@@ -172,14 +172,14 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..17483ba418ced47e84f5ee03badaa8e1
 +    }
 +    computeTop() {
 +        if (this._isDragging || !this.dom) {
-+            return;
-+        }
-+        const m = getMinimapMetrics(this.view);
-+        if (!isFinite(m.scale) || m.scale <= 0) {
              return;
          }
 -        const height = this.view.dom.clientHeight / SCALE;
 -        this.dom.style.height = height + "px";
++        const m = getMinimapMetrics(this.view);
++        if (!isFinite(m.scale) || m.scale <= 0) {
++            return;
++        }
 +        // The overlay marks the visible viewport. Both its top and its height are
 +        // measured in editor pixels (which include wrapped-line height), so the
 +        // box lines up with the text drawn in the minimap regardless of wrapping:
@@ -216,10 +216,10 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..17483ba418ced47e84f5ee03badaa8e1
 +        let top = align === "center" ? editorY - clientHeight / 2 : editorY;
 +        if (!isFinite(top) || top < 0) {
 +            top = 0;
-         }
++        }
 +        if (top > maxScroll) {
 +            top = maxScroll;
-+        }
+         }
 +        scrollDOM.scrollTop = top;
      }
      computeShowOverlay() {
@@ -377,7 +377,35 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..17483ba418ced47e84f5ee03badaa8e1
          this._previousTree = tree;
          /* Highlight the document, and store the text and tags for each line */
          const highlighter = {
-@@ -1066,8 +1213,9 @@
+@@ -1043,9 +1190,26 @@
+             this.text.update(update);
+             this.selection.update(update);
+             this.diagnostic.update(update);
+-            this.render();
++            this.requestRender();
+         }
+     }
++    /**
++     * Draw the minimap after the editor has measured its new content, but still
++     * in the same frame. If the new sizes cause another update, it's only drawn once.
++     */
++    requestRender() {
++        this.outdated = true;
++        this.view.requestMeasure({
++            key: this,
++            read: () => { },
++            write: () => {
++                if (this.outdated) {
++                    this.outdated = false;
++                    this.render();
++                }
++            },
++        });
++    }
+     getWidth() {
+         const editorWidth = this.view.dom.clientWidth;
+         if (editorWidth <= Scale.MaxWidth * WIDTH_RATIO) {
+@@ -1066,8 +1230,9 @@
          this.canvas.width = this.getWidth() * Scale.PixelMultiplier;
          const domHeight = this.view.dom.getBoundingClientRect().height;
          this.inner.style.minHeight = domHeight + "px";
@@ -389,7 +417,7 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..17483ba418ced47e84f5ee03badaa8e1
          const context = this.canvas.getContext("2d");
          if (!context) {
              return;
-@@ -1075,12 +1223,43 @@
+@@ -1075,12 +1240,43 @@
          context.clearRect(0, 0, this.canvas.width, this.canvas.height);
          /* We need to get the correct font dimensions before this to measure characters */
          const { charWidth, lineHeight } = this.text.measure(context);
@@ -421,7 +449,7 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..17483ba418ced47e84f5ee03badaa8e1
 +                block = this.view.lineBlockAt(row[0].from);
 +            }
 +            catch (e) {
-                 break;
++                break;
 +            }
 +            // Position every row by its real editor geometry: a wrapped line is
 +            // taller in the editor, so its block.top is pushed down and the rows
@@ -429,7 +457,7 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..17483ba418ced47e84f5ee03badaa8e1
 +            // minimap track the wrapped text instead of assuming uniform lines.
 +            const offsetY = block.top * m.scale - m.canvasTop;
 +            if (offsetY > m.canvasHeight) {
-+                break;
+                 break;
 +            }
 +            if (offsetY + block.height * m.scale < 0) {
 +                continue;
@@ -437,7 +465,7 @@ index c7c9a0406e1cfa2277ab6324fe47f70dd577e7c1..17483ba418ced47e84f5ee03badaa8e1
              const drawContext = {
                  offsetX: 0,
                  offsetY,
-@@ -1101,31 +1280,9 @@
+@@ -1101,31 +1297,9 @@
              this.text.drawLine(drawContext, i + 1);
              this.selection.drawLine(drawContext, i + 1);
              this.diagnostic.drawLine(drawContext, i + 1);
