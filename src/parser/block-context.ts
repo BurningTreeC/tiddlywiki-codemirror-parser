@@ -83,6 +83,20 @@ function findBlock(tree: Tree, pos: number, parser: TiddlyWikiParser): Tree | nu
   return null
 }
 
+/**
+ * Group the children of long lists, tables etc., same as it's done for the blocks of a document.
+ * Without groups it takes CodeMirror very long to go through a node with thousands of children.
+ */
+function balanceNodes(children: Tree["children"]) {
+  const nodes = children as Tree["children"][number][]
+  nodes.forEach((node, i) => {
+    // The nested blocks don't have a type, and they are balanced already
+    if (!(node instanceof Tree) || node.type === NodeType.none) return
+    balanceNodes(node.children)
+    nodes[i] = node.balance()
+  })
+}
+
 /** Input that remembers how far the parser looked, because an edit up to there can change the current block */
 class TrackedInput implements Input {
   reach = 0
@@ -534,6 +548,7 @@ export class BlockContext implements PartialParse {
       topID: Type.Document,
       start: position
     })
+    balanceNodes(children)
     this.blocks.push(new Tree(NodeType.none, children, positions, Math.max(length, info ? info.next : 0), info && [[blockInfo, info]]))
     this.blockPositions.push(position)
     this.buf.content = []
